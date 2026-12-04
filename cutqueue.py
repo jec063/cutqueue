@@ -30,6 +30,7 @@ MP4_OPTIONS = (
 )
 VIDEO_ONLY = ("-map", "0:v:0", "-map_metadata", "-1", "-map_chapters", "-1", "-an", "-sn", "-dn")
 DEMO_COLORS = {"A": "0xC62828", "B": "0x198754", "C": "0x2455D6"}
+DEMO_DURATION = 3
 
 
 @dataclass(frozen=True)
@@ -200,7 +201,7 @@ def generate_demo(directory: Path) -> None:
 
     for label, color in DEMO_COLORS.items():
         ffmpeg(
-            "-n", "-f", "lavfi", "-i", f"color=c={color}:s={WIDTH}x{HEIGHT}:r={FPS}:d=3",
+            "-n", "-f", "lavfi", "-i", f"color=c={color}:s={WIDTH}x{HEIGHT}:r={FPS}:d={DEMO_DURATION}",
             *VIDEO_ONLY, "-vf", f"drawtext=font=Sans:text={label}:fontcolor=white:"
             "fontsize=96:x=(w-tw)/2:y=(h-th)/2",
             *ENCODE_OPTIONS, *MP4_OPTIONS, str(directory / f"{label}.mp4"),

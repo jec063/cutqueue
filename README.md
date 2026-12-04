@@ -49,10 +49,20 @@ printf 'Open the previews in %s\n' "$demo_dir"
 
 The third edit changes B's end from 2.0 to 1.5 seconds while keeping the other trims and the order from the second edit.
 
+## Local timeline editor
+
+From the repository root, start the editor with `python3 -m cutqueue_web` and open `http://127.0.0.1:3000` in a browser that plays H.264 MP4. Use `--port` to choose a different local port. The editor uses the same Python and FFmpeg setup as the CLI.
+
+1. Click **Render preview** on the initial A → B → C timeline. Play the video and check for **0 reused** and **3 encoded**.
+2. Move C left twice and render again. The preview opens with C and reports **3 reused** and **0 encoded**.
+3. Change B's **End (s)** to `1.5` and render again. The preview is 4 seconds long and reports **2 reused** and **1 encoded**.
+
+The editor uses the three demo sources and keeps its preview cache for the lifetime of the server process. **Reset timeline** restores the initial edit and retains the cache. The renderer CLI is still the entry point for edit lists that reference your own media files.
+
 ## Tests
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-The integration tests decode the rendered frames to check the clip sequence, verify video properties and duration with ffprobe, and assert cache counts for all three demo edits. They also verify that cache identity follows file content and that a short encode leaves no cache entry.
+The renderer integration tests decode the rendered frames to check the clip sequence, verify timing and format with ffprobe, and assert cache counts. The editor integration tests exercise the HTTP render endpoint and check that it rejects edits outside the supported demo sources and trims.

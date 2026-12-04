@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CutQueue · Timeline editor</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/editor.css">
+  <script src="/editor.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <h1 class="brand"><span class="brand-mark" aria-hidden="true"></span>CutQueue</h1>
+      <div class="topbar-actions">
+        <button id="reset" type="button" disabled>Reset timeline</button>
+        <button id="render" class="primary" type="submit" form="edit-form" disabled>Render preview</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="workspace">
+      <section class="panel sources-panel" aria-labelledby="sources-title">
+        <h2 id="sources-title">Source clips</h2>
+        <ul id="sources" class="sources"></ul>
+      </section>
+
+      <section class="panel preview-panel" aria-labelledby="preview-title">
+        <div class="panel-heading">
+          <h2 id="preview-title">Preview</h2>
+          <span class="format">320 × 180 · 30 fps</span>
+        </div>
+        <div class="monitor">
+          <div id="placeholder" class="placeholder">
+            <span class="play-icon" aria-hidden="true"></span>
+            <p>Render a preview to play your cut.</p>
+          </div>
+          <video id="preview" aria-label="Rendered timeline preview" controls playsinline hidden></video>
+        </div>
+        <div id="results" class="results" aria-live="polite" hidden>
+          <span><strong id="reused">0</strong> reused</span>
+          <span><strong id="encoded">0</strong> encoded</span>
+          <span id="preview-duration"></span>
+        </div>
+        <p id="status" class="status" role="status">Loading demo clips…</p>
+      </section>
+    </div>
+
+    <section class="panel timeline-panel" aria-labelledby="timeline-title">
+      <div class="panel-heading">
+        <h2 id="timeline-title">Timeline</h2>
+        <span id="clip-count" class="format"></span>
+      </div>
+      <form id="edit-form">
+        <fieldset id="edit-controls" disabled>
+          <legend class="sr-only">Order and trims</legend>
+          <ol id="timeline" class="timeline"></ol>
+          <p id="empty-timeline" class="status" hidden>Add a source clip to begin.</p>
+        </fieldset>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
