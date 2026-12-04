@@ -73,6 +73,25 @@ class RendererTest(unittest.TestCase):
                 self.assert_preview(output, frames)
         self.assertEqual(len(list(self.cache.iterdir())), 4)
 
+    def test_one_frame_segments_stay_on_the_output_frame_grid(self):
+        order = "ABC" * 34
+        edit = self.directory / "one-frame-cuts.json"
+        edit.write_text(json.dumps({
+            "clips": [{"source": f"{label}.mp4", "start": 0, "end": 0.04} for label in order],
+        }))
+        output = self.directory / "one-frame-cuts.mp4"
+        result = cli("render", edit, output, "--cache-dir", self.cache)
+        self.assertEqual(json.loads(result.stdout), {"reused": 99, "encoded": 3})
+        self.assert_preview(output, order)
+        packets = json.loads(command(
+            "ffprobe", "-v", "error", "-show_packets", "-show_entries", "packet=pts,dts,duration",
+            "-of", "json", output,
+        ).stdout)["packets"]
+        self.assertEqual(packets, [
+            {"pts": index * 1000, "dts": index * 1000, "duration": 1000}
+            for index in range(len(order))
+        ])
+
     def test_cache_follows_contents_even_at_a_different_path(self):
         edit = self.directory / "edit.json"
         output = self.directory / "out.mp4"

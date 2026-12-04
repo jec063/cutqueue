@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 
 WIDTH, HEIGHT, FPS = 320, 180, 30
 TIMESCALE = 30_000
+FRAME_TICKS = TIMESCALE // FPS
 VIDEO_FILTER = (
     f"scale=w='max(2,2*trunc(min({WIDTH},{HEIGHT}*dar)/2))':"
     f"h='max(2,2*trunc(min({HEIGHT},{WIDTH}/dar)/2))',"
@@ -133,7 +134,7 @@ def encode_segment(clip: Clip, target: Path, signature: tuple[int, int, int, int
             raise ValueError(f"{clip.source}: trim extends beyond available video frames")
         # The concat demuxer uses the MP4 duration to place the next segment.
         stream = streams[0]
-        expected_ticks = frame_count * (TIMESCALE // FPS)
+        expected_ticks = frame_count * FRAME_TICKS
         if stream.get("time_base") != f"1/{TIMESCALE}" or stream.get("duration_ts") != expected_ticks:
             raise ValueError(f"{clip.source}: normalized segment has inconsistent timing")
         if source_signature(clip.source) != signature:
@@ -147,9 +148,12 @@ def assemble(segments: list[Path], cache: Path, output: Path) -> None:
             "ffconcat version 1.0\n" + "".join(f"file {segment.name}\n" for segment in segments),
             encoding="ascii",
         )
+        # Concat offsets use microseconds and can drift across many short clips.
+        # With B-frames disabled, packets are already in presentation order.
+        timestamps = f"setts=ts=N*{FRAME_TICKS}:duration={FRAME_TICKS}:time_base=1/{TIMESCALE}"
         ffmpeg(
             "-y", "-f", "concat", "-safe", "1", "-i", str(manifest),
-            *VIDEO_ONLY, "-c:v", "copy", *MP4_OPTIONS, str(temp),
+            *VIDEO_ONLY, "-c:v", "copy", "-bsf:v", timestamps, *MP4_OPTIONS, str(temp),
         )
         temp.replace(output)
 
