@@ -6,10 +6,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from threading import Lock
+import re
+import sqlite3
 
-from cutqueue import DEMO_COLORS, DEMO_DURATION, generate_demo, render, temporary_path, time_to_frame
+from cutqueue import DEMO_COLORS, DEMO_DURATION, time_to_frame
+from cutqueue_project import Project
 
 
 ASSETS = Path(__file__).resolve().parent / "web"
@@ -24,9 +25,10 @@ DEMO_SOURCES = {
 }
 MAX_CLIPS = 24
 MAX_EDIT_BYTES = 16_384
+SAVED_PREVIEW = re.compile(r"/api/revisions/([1-9][0-9]*)/preview\.mp4")
 
 
-def validate_edit(body: bytes) -> None:
+def validate_edit(body: bytes) -> list[dict]:
     try:
         document = json.loads(body.decode("utf-8"), parse_float=Decimal, parse_int=Decimal)
     except (ValueError, DecimalException, RecursionError) as error:
@@ -35,6 +37,7 @@ def validate_edit(body: bytes) -> None:
     if not isinstance(clips, list) or not 1 <= len(clips) <= MAX_CLIPS:
         raise ValueError(f"Add between 1 and {MAX_CLIPS} clips to the timeline.")
 
+    validated = []
     for index, clip in enumerate(clips, start=1):
         source = clip.get("source") if isinstance(clip, dict) else None
         if not isinstance(source, str) or source not in DEMO_SOURCES:
@@ -47,6 +50,8 @@ def validate_edit(body: bytes) -> None:
             raise ValueError(f"Clip {index} needs numeric trim times with up to six decimal places.")
         if not 0 <= start < end <= DEMO_DURATION or time_to_frame(start) == time_to_frame(end):
             raise ValueError(f"Clip {index} must span at least one frame between 0 and {DEMO_DURATION} seconds.")
+        validated.append({"source": source, "start": float(start), "end": float(end)})
+    return validated
 
 
 class EditorHandler(BaseHTTPRequestHandler):
@@ -65,13 +70,36 @@ class EditorHandler(BaseHTTPRequestHandler):
         self.reply(status, "application/json", json.dumps(data).encode("utf-8"))
 
     def do_GET(self):
+        preview_route = SAVED_PREVIEW.fullmatch(self.path)
         if self.path == "/api/demo":
             self.reply_json(HTTPStatus.OK, self.server.demo)
         elif self.path in ROUTES:
             asset, content_type = ROUTES[self.path]
             self.reply(HTTPStatus.OK, content_type, (ASSETS / asset).read_bytes())
+        elif self.path == "/api/revisions":
+            try:
+                revisions = self.server.project.revisions()
+            except sqlite3.Error as error:
+                self.log_error("History unavailable: %s", error)
+                self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not read revision history."})
+                return
+            self.reply_json(HTTPStatus.OK, revisions)
+        elif preview_route:
+            self.reply_saved_preview(preview_route[1])
         else:
             self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+
+    def reply_saved_preview(self, revision_id):
+        try:
+            preview = self.server.project.saved_preview(revision_id)
+        except sqlite3.Error as error:
+            self.log_error("Saved preview unavailable: %s", error)
+            self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not read the saved preview."})
+            return
+        if preview is None:
+            self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Saved preview not found."})
+        else:
+            self.reply(HTTPStatus.OK, "video/mp4", preview)
 
     def do_POST(self):
         if self.path != "/api/render":
@@ -90,61 +118,50 @@ class EditorHandler(BaseHTTPRequestHandler):
 
         body = self.rfile.read(length)
         try:
-            validate_edit(body)
+            clips = validate_edit(body)
         except ValueError as error:
             self.reply_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
             return
 
         try:
-            preview, counts = self.server.render_preview(body)
-        except (OSError, ValueError, RuntimeError) as error:
+            preview, counts, revision_id = self.server.project.render_preview(clips)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             self.log_error("Render failed: %s", error)
             self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Render failed. Check the server log."})
             return
         self.reply(HTTPStatus.OK, "video/mp4", preview, {
             "X-CutQueue-Reused": counts["reused"], "X-CutQueue-Encoded": counts["encoded"],
+            "X-CutQueue-Revision": revision_id,
         })
 
 
 class EditorServer(ThreadingHTTPServer):
     def __init__(self, address, workspace: Path):
-        self.workspace = workspace
-        self.render_lock = Lock()
+        self.project = Project(workspace)
         self.demo = {
             "sources": DEMO_SOURCES,
-            "clips": json.loads((workspace / "abc.json").read_text(encoding="utf-8"))["clips"],
+            "clips": self.project.initial_clips,
             "maxClips": MAX_CLIPS,
         }
         super().__init__(address, EditorHandler)
-
-    def render_preview(self, body: bytes) -> tuple[bytes, dict[str, int]]:
-        with (
-            self.render_lock,
-            temporary_path(self.workspace, ".json") as edit,
-            temporary_path(self.workspace, ".mp4") as output,
-        ):
-            edit.write_bytes(body)
-            counts = render(edit, output, self.workspace / "cache")
-            return output.read_bytes(), counts
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=3000)
+    parser.add_argument("--project-dir", type=Path, default=Path(".cutqueue-project"), help="store demo media, cache, and revisions here")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
 
     try:
-        with TemporaryDirectory(prefix="cutqueue-editor-") as directory:
-            workspace = Path(directory)
-            generate_demo(workspace)
-            with EditorServer(("127.0.0.1", args.port), workspace) as server:
-                print(f"CutQueue editor at http://127.0.0.1:{server.server_port}", flush=True)
-                server.serve_forever()
+        with EditorServer(("127.0.0.1", args.port), args.project_dir) as server:
+            print(f"CutQueue editor at http://127.0.0.1:{server.server_port}", flush=True)
+            print(f"Project directory {server.project.directory}", flush=True)
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
         parser.exit(1, f"cutqueue editor: {error}\n")
 
 

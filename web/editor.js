@@ -1,5 +1,6 @@
 const sourcesList = document.querySelector('#sources');
 const timelineList = document.querySelector('#timeline');
+const historyList = document.querySelector('#history');
 const form = document.querySelector('#edit-form');
 const controls = document.querySelector('#edit-controls');
 const renderButton = document.querySelector('#render');
@@ -10,7 +11,8 @@ const results = document.querySelector('#results');
 
 let demo;
 let clips = [];
-let busy = false;
+let revisions = [];
+let pending;
 let previewUrl;
 
 function make(tag, className, text) {
@@ -39,12 +41,16 @@ function makeButton(text, label, action) {
 }
 
 function refreshControls() {
+  const busy = Boolean(pending);
   controls.disabled = busy;
   resetButton.disabled = busy;
   renderButton.disabled = busy || clips.length === 0;
-  renderButton.textContent = busy ? 'Rendering…' : 'Render preview';
+  renderButton.textContent = pending === 'render' ? 'Rendering…' : 'Render preview';
   for (const button of sourcesList.querySelectorAll('button')) {
     button.disabled = busy || clips.length >= demo.maxClips;
+  }
+  for (const button of historyList.querySelectorAll('button')) {
+    button.disabled = busy;
   }
 }
 
@@ -130,17 +136,71 @@ function drawTimeline() {
   refreshControls();
 }
 
-function resetTimeline() {
-  clips = demo.clips.map(clip => ({ ...clip }));
+function loadTimeline(timeline) {
+  clips = timeline.map(clip => ({ ...clip }));
   drawTimeline();
+}
+
+function resetTimeline() {
+  loadTimeline(demo.clips);
   timelineChanged();
+}
+
+function drawHistory() {
+  const items = revisions.map(revision => {
+    const row = make('li');
+    const button = makeButton(`Revision ${revision.id}`, `Open revision ${revision.id}`, () => openRevision(revision));
+    button.dataset.revision = revision.id;
+    const order = revision.clips.map(clip => demo.sources[clip.source].label).join(' → ');
+    button.append(make('span', '', order));
+    row.append(button);
+    return row;
+  });
+  historyList.replaceChildren(...items);
+  document.querySelector('#empty-history').hidden = items.length > 0;
+  refreshControls();
+}
+
+function showPreview(blob, revision) {
+  const nextUrl = URL.createObjectURL(blob);
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = nextUrl;
+  preview.src = previewUrl;
+  preview.hidden = false;
+  document.querySelector('#placeholder').hidden = true;
+  document.querySelector('#reused').textContent = revision.reused;
+  document.querySelector('#encoded').textContent = revision.encoded;
+  document.querySelector('#preview-duration').textContent = '';
+  results.hidden = false;
+  for (const button of historyList.querySelectorAll('button')) {
+    button.setAttribute('aria-current', Number(button.dataset.revision) === revision.id ? 'true' : 'false');
+  }
+}
+
+async function openRevision(revision) {
+  pending = 'open';
+  refreshControls();
+  showStatus(`Opening revision ${revision.id}…`);
+  try {
+    const response = await fetch(`/api/revisions/${revision.id}/preview.mp4`);
+    if (!response.ok) throw new Error();
+    const blob = await response.blob();
+    loadTimeline(revision.clips);
+    showPreview(blob, revision);
+    showStatus(`Opened revision ${revision.id}. The cache counts are from its original render.`);
+  } catch {
+    showStatus(`Could not open revision ${revision.id}.`, true);
+  } finally {
+    pending = undefined;
+    refreshControls();
+  }
 }
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  if (busy || clips.length === 0) return;
+  if (pending || clips.length === 0) return;
   const edit = { clips: clips.map(clip => ({ ...clip, start: Number(clip.start), end: Number(clip.end) })) };
-  busy = true;
+  pending = 'render';
   refreshControls();
   showStatus('Rendering preview…');
   try {
@@ -150,21 +210,21 @@ form.addEventListener('submit', async event => {
       body: JSON.stringify(edit),
     });
     if (!response.ok) throw new Error((await response.json()).error);
-    const nextUrl = URL.createObjectURL(await response.blob());
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    previewUrl = nextUrl;
-    preview.src = previewUrl;
-    preview.hidden = false;
-    document.querySelector('#placeholder').hidden = true;
-    document.querySelector('#reused').textContent = response.headers.get('X-CutQueue-Reused');
-    document.querySelector('#encoded').textContent = response.headers.get('X-CutQueue-Encoded');
-    document.querySelector('#preview-duration').textContent = '';
-    results.hidden = false;
-    showStatus('');
+    const blob = await response.blob();
+    const revision = {
+      id: Number(response.headers.get('X-CutQueue-Revision')),
+      reused: Number(response.headers.get('X-CutQueue-Reused')),
+      encoded: Number(response.headers.get('X-CutQueue-Encoded')),
+      clips: edit.clips,
+    };
+    revisions.unshift(revision);
+    drawHistory();
+    showPreview(blob, revision);
+    showStatus(`Saved revision ${revision.id}.`);
   } catch (error) {
     showStatus(error.message || 'Could not render the preview.', true);
   } finally {
-    busy = false;
+    pending = undefined;
     refreshControls();
   }
 });
@@ -177,13 +237,16 @@ resetButton.addEventListener('click', resetTimeline);
 
 async function loadDemo() {
   try {
-    const response = await fetch('/api/demo');
-    if (!response.ok) throw new Error();
-    demo = await response.json();
+    const [demoResponse, revisionsResponse] = await Promise.all([fetch('/api/demo'), fetch('/api/revisions')]);
+    if (!demoResponse.ok || !revisionsResponse.ok) throw new Error();
+    demo = await demoResponse.json();
+    revisions = await revisionsResponse.json();
     drawSources();
     resetTimeline();
+    drawHistory();
+    if (revisions.length > 0) await openRevision(revisions[0]);
   } catch {
-    showStatus('Could not load the demo. Check that the editor server is running.', true);
+    showStatus('Could not load the project. Check the editor server log.', true);
   }
 }
 
