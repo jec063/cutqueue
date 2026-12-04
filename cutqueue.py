@@ -1,0 +1,241 @@
+"""Render a silent MP4 timeline from cached, normalized video segments."""
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+from tempfile import NamedTemporaryFile
+
+
+WIDTH, HEIGHT, FPS = 320, 180, 30
+TIMESCALE = 30_000
+FRAME_TICKS = TIMESCALE // FPS
+VIDEO_FILTER = (
+    f"scale=w='max(2,2*trunc(min({WIDTH},{HEIGHT}*dar)/2))':"
+    f"h='max(2,2*trunc(min({HEIGHT},{WIDTH}/dar)/2))',"
+    f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+)
+ENCODE_OPTIONS = (
+    "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-profile:v", "high",
+    "-pix_fmt", "yuv420p", "-bf", "0", "-g", str(FPS), "-threads:v", "2",
+    "-r", str(FPS), "-fps_mode", "cfr",
+)
+MP4_OPTIONS = (
+    "-video_track_timescale", str(TIMESCALE), "-movie_timescale", str(TIMESCALE),
+    "-movflags", "+faststart",
+)
+VIDEO_ONLY = ("-map", "0:v:0", "-map_metadata", "-1", "-map_chapters", "-1", "-an", "-sn", "-dn")
+DEMO_COLORS = {"A": "0xC62828", "B": "0x198754", "C": "0x2455D6"}
+
+
+@dataclass(frozen=True)
+class Clip:
+    source: Path
+    start: Decimal
+    end: Decimal
+
+
+def run(*args: str) -> str:
+    try:
+        return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+    except FileNotFoundError as error:
+        raise RuntimeError(f"{args[0]} is required on PATH") from error
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"{args[0]} failed: {error.stderr.strip()}") from error
+
+
+def ffmpeg(*args: str) -> None:
+    run("ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-filter_threads", "1", *args)
+
+
+def time_to_frame(seconds: Decimal) -> int:
+    numerator, denominator = seconds.as_integer_ratio()
+    return (2 * numerator * FPS + denominator) // (2 * denominator)
+
+
+def read_edit_list(path: Path) -> list[Clip]:
+    document = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal, parse_int=Decimal)
+    if not isinstance(document, dict) or not isinstance(document.get("clips"), list) or not document["clips"]:
+        raise ValueError("edit list must contain a nonempty 'clips' array")
+
+    clips = []
+    for index, entry in enumerate(document["clips"], start=1):
+        if not isinstance(entry, dict) or not isinstance(entry.get("source"), str) or not entry["source"]:
+            raise ValueError(f"clip {index} needs a nonempty source path")
+        start, end = entry.get("start"), entry.get("end")
+        if not all(isinstance(time, Decimal) and time.is_finite() for time in (start, end)):
+            raise ValueError(f"clip {index} needs numeric start and end times in seconds")
+        if start < 0 or end <= start or time_to_frame(end) <= time_to_frame(start):
+            raise ValueError(f"clip {index} needs a nonnegative trim spanning at least one output frame")
+        clips.append(Clip((path.parent / entry["source"]).resolve(), start, end))
+    return clips
+
+
+def source_signature(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def source_hash(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def segment_key(clip: Clip, digest: str, ffmpeg_version: str) -> str:
+    settings = {
+        "version": 1,
+        "ffmpeg": ffmpeg_version,
+        "fps": FPS,
+        "filter": VIDEO_FILTER,
+        "encode": ENCODE_OPTIONS,
+        "mp4": MP4_OPTIONS,
+    }
+    payload = {
+        "source_sha256": digest,
+        "start": clip.start.as_integer_ratio(),
+        "end": clip.end.as_integer_ratio(),
+        "settings": settings,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+@contextmanager
+def temporary_path(directory: Path, suffix: str):
+    with NamedTemporaryFile(dir=directory, prefix=".cutqueue-", suffix=suffix, delete=False) as handle:
+        path = Path(handle.name)
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def encode_segment(clip: Clip, target: Path, signature: tuple[int, int, int, int, int]) -> None:
+    first, stop = time_to_frame(clip.start), time_to_frame(clip.end)
+    frame_count = stop - first
+    filters = (
+        f"setpts=PTS-STARTPTS,fps={FPS},trim=start_frame={first}:end_frame={stop},"
+        f"setpts=PTS-STARTPTS,{VIDEO_FILTER}"
+    )
+    with temporary_path(target.parent, ".mp4") as temp:
+        ffmpeg(
+            "-y", "-i", str(clip.source), *VIDEO_ONLY, "-vf", filters,
+            "-frames:v", str(frame_count), *ENCODE_OPTIONS, *MP4_OPTIONS, str(temp),
+        )
+        probe = json.loads(run(
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=nb_frames,time_base,duration_ts", "-of", "json", str(temp),
+        ))
+        streams = probe.get("streams", [])
+        if not streams or streams[0].get("nb_frames") != str(frame_count):
+            raise ValueError(f"{clip.source}: trim extends beyond available video frames")
+        # The concat demuxer uses the MP4 duration to place the next segment.
+        stream = streams[0]
+        expected_ticks = frame_count * FRAME_TICKS
+        if stream.get("time_base") != f"1/{TIMESCALE}" or stream.get("duration_ts") != expected_ticks:
+            raise ValueError(f"{clip.source}: normalized segment has inconsistent timing")
+        if source_signature(clip.source) != signature:
+            raise ValueError(f"source changed during encode: {clip.source}")
+        temp.replace(target)
+
+
+def assemble(segments: list[Path], cache: Path, output: Path) -> None:
+    with temporary_path(cache, ".ffconcat") as manifest, temporary_path(output.parent, ".mp4") as temp:
+        manifest.write_text(
+            "ffconcat version 1.0\n" + "".join(f"file {segment.name}\n" for segment in segments),
+            encoding="ascii",
+        )
+        # Concat offsets use microseconds and can drift across many short clips.
+        # With B-frames disabled, packets are already in presentation order.
+        timestamps = f"setts=ts=N*{FRAME_TICKS}:duration={FRAME_TICKS}:time_base=1/{TIMESCALE}"
+        ffmpeg(
+            "-y", "-f", "concat", "-safe", "1", "-i", str(manifest),
+            *VIDEO_ONLY, "-c:v", "copy", "-bsf:v", timestamps, *MP4_OPTIONS, str(temp),
+        )
+        temp.replace(output)
+
+
+def render(edit_list: Path, output: Path, cache: Path) -> dict[str, int]:
+    clips = read_edit_list(edit_list)
+    cache, output = cache.resolve(), output.resolve()
+    if output.suffix.lower() != ".mp4":
+        raise ValueError("preview output must have an .mp4 extension")
+    if output.is_relative_to(cache) or output == edit_list.resolve() or any(output == clip.source for clip in clips):
+        raise ValueError("preview must be outside the cache and distinct from the edit list and source clips")
+    cache.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_version = run("ffmpeg", "-version").splitlines()[0]
+    segments = []
+    hashes = {}
+    counts = {"reused": 0, "encoded": 0}
+    for clip in clips:
+        signature = source_signature(clip.source)
+        if signature not in hashes:
+            hashes[signature] = source_hash(clip.source)
+        if source_signature(clip.source) != signature:
+            raise ValueError(f"source changed during hashing: {clip.source}")
+        segment = cache / f"{segment_key(clip, hashes[signature], ffmpeg_version)}.mp4"
+        if segment.is_file():
+            counts["reused"] += 1
+        else:
+            encode_segment(clip, segment, signature)
+            counts["encoded"] += 1
+        segments.append(segment)
+
+    assemble(segments, cache, output)
+    return counts
+
+
+def generate_demo(directory: Path) -> None:
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    timelines = {"abc": "ABC", "cab": "CAB", "cab-trimmed": "CAB"}
+    demo_files = [f"{label}.mp4" for label in DEMO_COLORS] + [f"{name}.json" for name in timelines]
+    for name in demo_files:
+        if (directory / name).exists():
+            raise ValueError(f"demo file already exists: {directory / name}")
+
+    for label, color in DEMO_COLORS.items():
+        ffmpeg(
+            "-n", "-f", "lavfi", "-i", f"color=c={color}:s={WIDTH}x{HEIGHT}:r={FPS}:d=3",
+            *VIDEO_ONLY, "-vf", f"drawtext=font=Sans:text={label}:fontcolor=white:"
+            "fontsize=96:x=(w-tw)/2:y=(h-th)/2",
+            *ENCODE_OPTIONS, *MP4_OPTIONS, str(directory / f"{label}.mp4"),
+        )
+    for name, order in timelines.items():
+        clips = [
+            {
+                "source": f"{label}.mp4",
+                "start": 0.5,
+                "end": 1.5 if name == "cab-trimmed" and label == "B" else 2,
+            }
+            for label in order
+        ]
+        (directory / f"{name}.json").write_text(json.dumps({"clips": clips}, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    demo_parser = commands.add_parser("generate-demo", help="create three labeled clips and edit lists")
+    demo_parser.add_argument("directory", type=Path)
+    render_parser = commands.add_parser("render", help="render a JSON edit list to an MP4")
+    render_parser.add_argument("edit_list", type=Path)
+    render_parser.add_argument("output", type=Path)
+    render_parser.add_argument("--cache-dir", type=Path, default=Path(".cutqueue-cache"))
+    args = parser.parse_args()
+
+    try:
+        if args.command == "generate-demo":
+            generate_demo(args.directory)
+        else:
+            print(json.dumps(render(args.edit_list, args.output, args.cache_dir)))
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.exit(1, f"cutqueue: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
