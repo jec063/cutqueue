@@ -11,6 +11,7 @@ import sqlite3
 
 from cutqueue import DEMO_COLORS, DEMO_DURATION, time_to_frame
 from cutqueue_project import Project
+from cutqueue_worker import RenderWorker
 
 
 ASSETS = Path(__file__).resolve().parent / "web"
@@ -26,6 +27,7 @@ DEMO_SOURCES = {
 MAX_CLIPS = 24
 MAX_EDIT_BYTES = 16_384
 SAVED_PREVIEW = re.compile(r"/api/revisions/([1-9][0-9]*)/preview\.mp4")
+JOB = re.compile(r"/api/jobs/([1-9][0-9]*)")
 
 
 def validate_edit(body: bytes) -> list[dict]:
@@ -66,11 +68,12 @@ class EditorHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def reply_json(self, status, data):
-        self.reply(status, "application/json", json.dumps(data).encode("utf-8"))
+    def reply_json(self, status, data, headers=None):
+        self.reply(status, "application/json", json.dumps(data).encode("utf-8"), headers)
 
     def do_GET(self):
         preview_route = SAVED_PREVIEW.fullmatch(self.path)
+        job_route = JOB.fullmatch(self.path)
         if self.path == "/api/demo":
             self.reply_json(HTTPStatus.OK, self.server.demo)
         elif self.path in ROUTES:
@@ -86,6 +89,8 @@ class EditorHandler(BaseHTTPRequestHandler):
             self.reply_json(HTTPStatus.OK, revisions)
         elif preview_route:
             self.reply_saved_preview(preview_route[1])
+        elif self.path == "/api/jobs" or job_route:
+            self.reply_jobs(job_route[1] if job_route else None)
         else:
             self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
 
@@ -101,8 +106,21 @@ class EditorHandler(BaseHTTPRequestHandler):
         else:
             self.reply(HTTPStatus.OK, "video/mp4", preview)
 
+    def reply_jobs(self, job_id):
+        project = self.server.project
+        try:
+            jobs = project.jobs() if job_id is None else project.job(job_id)
+        except sqlite3.Error as error:
+            self.log_error("Render queue unavailable: %s", error)
+            self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not read the render queue."})
+            return
+        if jobs is None:
+            self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Render job not found."})
+        else:
+            self.reply_json(HTTPStatus.OK, jobs)
+
     def do_POST(self):
-        if self.path != "/api/render":
+        if self.path not in ("/api/jobs", "/api/render"):
             self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
             return
         if self.headers.get_content_type() != "application/json":
@@ -124,19 +142,32 @@ class EditorHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            preview, counts, revision_id = self.server.project.render_preview(clips)
+            worker = self.server.worker
+            job_id = worker.submit(clips)
+            if self.path == "/api/jobs":
+                self.reply_json(HTTPStatus.ACCEPTED, {"id": job_id, "status": "queued"}, {
+                    "Location": f"/api/jobs/{job_id}",
+                })
+                return
+            # The original endpoint waits for the same worker and returns the MP4.
+            job = worker.wait(job_id)
+            if job["status"] == "failed":
+                self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": job["error"]})
+                return
+            preview = self.server.project.saved_preview(job["revision_id"])
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             self.log_error("Render failed: %s", error)
             self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Render failed. Check the server log."})
             return
         self.reply(HTTPStatus.OK, "video/mp4", preview, {
-            "X-CutQueue-Reused": counts["reused"], "X-CutQueue-Encoded": counts["encoded"],
-            "X-CutQueue-Revision": revision_id,
+            "X-CutQueue-Reused": job["reused"], "X-CutQueue-Encoded": job["encoded"],
+            "X-CutQueue-Revision": job["revision_id"],
         })
 
 
 class EditorServer(ThreadingHTTPServer):
     def __init__(self, address, workspace: Path):
+        self.worker = None
         self.project = Project(workspace)
         self.demo = {
             "sources": DEMO_SOURCES,
@@ -144,6 +175,17 @@ class EditorServer(ThreadingHTTPServer):
             "maxClips": MAX_CLIPS,
         }
         super().__init__(address, EditorHandler)
+        try:
+            self.worker = RenderWorker(self.project)
+        except BaseException:
+            super().server_close()
+            raise
+
+    def server_close(self):
+        super().server_close()
+        if self.worker is not None:
+            self.worker.close()
+            self.worker = None
 
 
 def main():

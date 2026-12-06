@@ -59,14 +59,20 @@ Start with an empty project to reproduce the cache counts below.
 python3 -m cutqueue_web --project-dir "$(mktemp -d)"
 ```
 
-1. Click **Render preview** on the initial A → B → C timeline. Play the video and check for **0 reused** and **3 encoded**.
-2. Move C left twice and render again. The preview opens with C and reports **3 reused** and **0 encoded**.
-3. Change B's **End (s)** to `1.5` and render again. The preview is 4 seconds long and reports **2 reused** and **1 encoded**.
+1. Click **Queue preview** on the initial A → B → C timeline. Once the job finishes, play the video and check for **0 reused** and **3 encoded**.
+2. Move C left twice and queue another preview. The video opens with C and reports **3 reused** and **0 encoded**.
+3. Change B's **End (s)** to `1.5` and queue another preview. The video is 4 seconds long and reports **2 reused** and **1 encoded**.
 4. Open **Revision 1** in **Cut history** to restore A → B → C and view its saved MP4 immediately. The cache counts describe the original render.
 
-The editor saves each completed preview, edit list, and cache counts together in SQLite. It opens the newest revision when you reload the page or restart with the same project directory. You can reopen an older revision and render any changes as a new revision. **Reset timeline** restores the initial edit. Edits are saved when a render completes.
+The editor queues a snapshot of the current timeline and lets you continue editing while the worker renders. **Render queue** shows which jobs are queued, rendering, saved, or failed. The local worker renders one job at a time in submission order so later jobs can reuse segments from earlier jobs. Queued and interrupted jobs resume when you restart with the same project directory. Each project supports one running worker.
 
-The project directory defaults to `.cutqueue-project` in the current directory and contains the generated demo sources, segment cache, and `revisions.sqlite3`. The renderer CLI supports edit lists that reference your own media files.
+The worker saves each completed preview, edit list, and cache counts together in SQLite. The editor opens the newest saved revision on reload. You can reopen an older cut and queue changes as a new revision. **Reset timeline** restores the initial edit.
+
+The project directory defaults to `.cutqueue-project` in the current directory and contains the generated demo sources, segment cache, and SQLite files. The renderer CLI supports edit lists that reference your own media files.
+
+### Queue API
+
+`POST /api/jobs` accepts the demo edit-list format and returns `202 Accepted` with the job ID. `GET /api/jobs` lists jobs, and `GET /api/jobs/<id>` reports a job's status, revision ID and cache counts on success, or an error on failure. Fetch a completed preview at `GET /api/revisions/<id>/preview.mp4` using its revision ID. The original `POST /api/render` endpoint submits to the same queue, waits, and returns the MP4.
 
 ## Tests
 
@@ -74,4 +80,4 @@ The project directory defaults to `.cutqueue-project` in the current directory a
 python3 -m unittest discover -s tests -v
 ```
 
-The renderer integration tests decode the rendered frames to check the clip sequence, verify timing and format with ffprobe, and assert cache counts. The editor integration tests also exercise HTTP input validation and verify that saved cuts, playable previews, and cached segments survive a server restart.
+The renderer integration tests decode the rendered frames to check clip sequence, verify timing and format with ffprobe, and assert cache counts. The editor integration tests also check asynchronous submission, job ordering, failure handling, and recovery across a restart.

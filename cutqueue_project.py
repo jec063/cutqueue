@@ -6,9 +6,14 @@ import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
-from threading import Lock
 
 from cutqueue import DEMO_COLORS, generate_demo, render, temporary_path
+
+
+JOB_STATUS_QUERY = """
+    SELECT jobs.id, jobs.status, jobs.revision_id, revisions.reused, revisions.encoded, jobs.error
+    FROM jobs LEFT JOIN revisions ON revisions.id = jobs.revision_id
+"""
 
 
 class Project:
@@ -18,7 +23,6 @@ class Project:
         self.sources = self.directory / "sources"
         self.cache = self.directory / "cache"
         self.database = self.directory / "revisions.sqlite3"
-        self.render_lock = Lock()
         self.prepare_sources()
         self.initial_clips = json.loads((self.sources / "abc.json").read_text(encoding="utf-8"))["clips"]
         with closing(sqlite3.connect(self.database)) as database, database:
@@ -31,6 +35,16 @@ class Project:
                     preview BLOB NOT NULL
                 )
             """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY,
+                    edit_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+                    revision_id INTEGER REFERENCES revisions(id),
+                    error TEXT
+                )
+            """)
+            database.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, id)")
 
     def prepare_sources(self):
         if not self.sources.exists():
@@ -47,13 +61,33 @@ class Project:
         if not all((self.sources / name).is_file() for name in required):
             raise ValueError(f"Project demo sources are incomplete in {self.sources}.")
 
-    def render_preview(self, clips):
+    def enqueue(self, clips) -> int:
+        with closing(sqlite3.connect(self.database)) as database, database:
+            job = database.execute(
+                "INSERT INTO jobs (edit_json, status) VALUES (?, 'queued')",
+                (json.dumps({"clips": clips}),),
+            )
+            return job.lastrowid
+
+    def recover_jobs(self):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'")
+
+    def claim_job(self):
+        # Only the worker holding the project lock can claim jobs.
+        with closing(sqlite3.connect(self.database)) as database, database:
+            job = database.execute(
+                "SELECT id, edit_json FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1",
+            ).fetchone()
+            if job:
+                database.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job[0],))
+            return job
+
+    def render_job(self, job_id, timeline):
         with (
-            self.render_lock,
             temporary_path(self.sources, ".json") as edit,
             temporary_path(self.directory, ".mp4") as output,
         ):
-            timeline = json.dumps({"clips": clips})
             edit.write_text(timeline, encoding="utf-8")
             counts = render(edit, output, self.cache)
             preview = output.read_bytes()
@@ -62,7 +96,25 @@ class Project:
                     "INSERT INTO revisions (edit_json, reused, encoded, preview) VALUES (?, ?, ?, ?)",
                     (timeline, counts["reused"], counts["encoded"], preview),
                 ).lastrowid
-            return preview, counts, revision_id
+                database.execute(
+                    "UPDATE jobs SET status = 'succeeded', revision_id = ? WHERE id = ?",
+                    (revision_id, job_id),
+                )
+
+    def fail_job(self, job_id, message):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("UPDATE jobs SET status = 'failed', error = ? WHERE id = ?", (message, job_id))
+
+    def job(self, job_id):
+        with closing(sqlite3.connect(self.database)) as database:
+            database.row_factory = sqlite3.Row
+            row = database.execute(JOB_STATUS_QUERY + " WHERE jobs.id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def jobs(self):
+        with closing(sqlite3.connect(self.database)) as database:
+            database.row_factory = sqlite3.Row
+            return [dict(row) for row in database.execute(JOB_STATUS_QUERY + " ORDER BY jobs.id DESC")]
 
     def revisions(self):
         with closing(sqlite3.connect(self.database)) as database:
@@ -72,7 +124,7 @@ class Project:
                 for revision_id, edit_json, reused, encoded in rows
             ]
 
-    def saved_preview(self, revision_id: str) -> bytes | None:
+    def saved_preview(self, revision_id: str | int) -> bytes | None:
         with closing(sqlite3.connect(self.database)) as database:
             row = database.execute("SELECT preview FROM revisions WHERE id = ?", (revision_id,)).fetchone()
             return row[0] if row else None

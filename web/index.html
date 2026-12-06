@@ -14,7 +14,7 @@
       <h1 class="brand"><span class="brand-mark" aria-hidden="true"></span>CutQueue</h1>
       <div class="topbar-actions">
         <button id="reset" type="button" disabled>Reset timeline</button>
-        <button id="render" class="primary" type="submit" form="edit-form" disabled>Render preview</button>
+        <button id="render" class="primary" type="submit" form="edit-form" disabled>Queue preview</button>
       </div>
     </div>
   </header>
@@ -59,6 +59,12 @@
           <p id="empty-timeline" class="status" hidden>Add a source clip to begin.</p>
         </fieldset>
       </form>
+    </section>
+
+    <section class="panel queue-panel" aria-labelledby="queue-title">
+      <h2 id="queue-title">Render queue</h2>
+      <p id="empty-queue" class="status">No render jobs yet.</p>
+      <ul id="jobs" class="jobs"></ul>
     </section>
 
     <section class="panel history-panel" aria-labelledby="history-title">

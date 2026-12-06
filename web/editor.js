@@ -1,6 +1,7 @@
 const sourcesList = document.querySelector('#sources');
 const timelineList = document.querySelector('#timeline');
 const historyList = document.querySelector('#history');
+const jobsList = document.querySelector('#jobs');
 const form = document.querySelector('#edit-form');
 const controls = document.querySelector('#edit-controls');
 const renderButton = document.querySelector('#render');
@@ -14,6 +15,11 @@ let clips = [];
 let revisions = [];
 let pending;
 let previewUrl;
+let previewRevision;
+let timelineVersion = 0;
+let latestSubmission;
+let monitoring = false;
+const jobs = new Map();
 
 function make(tag, className, text) {
   const element = document.createElement(tag);
@@ -28,7 +34,8 @@ function showStatus(message, error = false) {
 }
 
 function timelineChanged() {
-  showStatus(previewUrl ? 'Timeline changed. Render again to update the preview.' : '');
+  timelineVersion += 1;
+  showStatus(previewUrl ? 'Timeline changed. Queue a preview to see the updated cut.' : '');
 }
 
 function makeButton(text, label, action) {
@@ -45,7 +52,7 @@ function refreshControls() {
   controls.disabled = busy;
   resetButton.disabled = busy;
   renderButton.disabled = busy || clips.length === 0;
-  renderButton.textContent = pending === 'render' ? 'Rendering…' : 'Render preview';
+  renderButton.textContent = pending === 'submit' ? 'Submitting…' : 'Queue preview';
   for (const button of sourcesList.querySelectorAll('button')) {
     button.disabled = busy || clips.length >= demo.maxClips;
   }
@@ -151,6 +158,7 @@ function drawHistory() {
     const row = make('li');
     const button = makeButton(`Revision ${revision.id}`, `Open revision ${revision.id}`, () => openRevision(revision));
     button.dataset.revision = revision.id;
+    if (revision.id === previewRevision) button.setAttribute('aria-current', 'true');
     const order = revision.clips.map(clip => demo.sources[clip.source].label).join(' → ');
     button.append(make('span', '', order));
     row.append(button);
@@ -172,19 +180,25 @@ function showPreview(blob, revision) {
   document.querySelector('#encoded').textContent = revision.encoded;
   document.querySelector('#preview-duration').textContent = '';
   results.hidden = false;
+  previewRevision = revision.id;
   for (const button of historyList.querySelectorAll('button')) {
     button.setAttribute('aria-current', Number(button.dataset.revision) === revision.id ? 'true' : 'false');
   }
 }
 
+async function previewBlob(revisionId) {
+  const response = await fetch(`/api/revisions/${revisionId}/preview.mp4`);
+  if (!response.ok) throw new Error('Could not load the saved preview.');
+  return response.blob();
+}
+
 async function openRevision(revision) {
+  latestSubmission = undefined;
   pending = 'open';
   refreshControls();
   showStatus(`Opening revision ${revision.id}…`);
   try {
-    const response = await fetch(`/api/revisions/${revision.id}/preview.mp4`);
-    if (!response.ok) throw new Error();
-    const blob = await response.blob();
+    const blob = await previewBlob(revision.id);
     loadTimeline(revision.clips);
     showPreview(blob, revision);
     showStatus(`Opened revision ${revision.id}. The cache counts are from its original render.`);
@@ -196,33 +210,106 @@ async function openRevision(revision) {
   }
 }
 
+function applyJobs(updated) {
+  for (const job of updated) jobs.set(job.id, job);
+  const rows = [...jobs.values()].sort((a, b) => b.id - a.id).map(job => {
+    const messages = {
+      queued: 'Queued',
+      running: 'Rendering',
+      succeeded: `Saved as revision ${job.revision_id}`,
+      failed: job.error,
+    };
+    const row = make('li', 'job');
+    row.append(make('strong', '', `Job ${job.id}`), make('span', job.status === 'failed' ? 'error' : '', messages[job.status]));
+    return row;
+  });
+  jobsList.replaceChildren(...rows);
+  document.querySelector('#empty-queue').hidden = rows.length > 0;
+}
+
+async function getJSON(path) {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error();
+  return response.json();
+}
+
+function hasActiveJobs() {
+  return [...jobs.values()].some(job => job.status === 'queued' || job.status === 'running');
+}
+
+function hasNewRevisions() {
+  const latestRevision = revisions[0]?.id ?? 0;
+  return [...jobs.values()].some(job => job.revision_id > latestRevision);
+}
+
+async function showCompletedSubmission() {
+  const submission = latestSubmission;
+  if (!submission || pending) return;
+  const job = jobs.get(submission.id);
+  if (job.status === 'failed') {
+    latestSubmission = undefined;
+    showStatus(`Job ${job.id}: ${job.error}`, true);
+  } else if (job.status === 'succeeded') {
+    const revision = revisions.find(item => item.id === job.revision_id);
+    try {
+      const blob = await previewBlob(revision.id);
+      if (latestSubmission !== submission || pending) return;
+      latestSubmission = undefined;
+      showPreview(blob, revision);
+      const changed = timelineVersion !== submission.timelineVersion;
+      showStatus(`Saved revision ${revision.id}.${changed ? ' The timeline has newer edits.' : ''}`);
+    } catch (error) {
+      if (latestSubmission !== submission || pending) return;
+      latestSubmission = undefined;
+      showStatus(`Saved revision ${revision.id}. ${error.message}`, true);
+    }
+  }
+}
+
+async function monitorJobs() {
+  if (monitoring) return;
+  monitoring = true;
+  try {
+    while (latestSubmission || hasActiveJobs() || hasNewRevisions()) {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      try {
+        applyJobs(await getJSON('/api/jobs'));
+        if (hasNewRevisions()) {
+          revisions = await getJSON('/api/revisions');
+          drawHistory();
+        }
+        await showCompletedSubmission();
+      } catch {
+        if (!pending) showStatus('Could not refresh the render queue. Retrying…', true);
+      }
+    }
+  } finally {
+    monitoring = false;
+  }
+}
+
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (pending || clips.length === 0) return;
   const edit = { clips: clips.map(clip => ({ ...clip, start: Number(clip.start), end: Number(clip.end) })) };
-  pending = 'render';
+  const submittedVersion = timelineVersion;
+  pending = 'submit';
   refreshControls();
-  showStatus('Rendering preview…');
+  showStatus('Submitting render job…');
   try {
-    const response = await fetch('/api/render', {
+    const response = await fetch('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(edit),
     });
-    if (!response.ok) throw new Error((await response.json()).error);
-    const blob = await response.blob();
-    const revision = {
-      id: Number(response.headers.get('X-CutQueue-Revision')),
-      reused: Number(response.headers.get('X-CutQueue-Reused')),
-      encoded: Number(response.headers.get('X-CutQueue-Encoded')),
-      clips: edit.clips,
-    };
-    revisions.unshift(revision);
-    drawHistory();
-    showPreview(blob, revision);
-    showStatus(`Saved revision ${revision.id}.`);
+    const job = await response.json();
+    if (!response.ok) throw new Error(job.error);
+    latestSubmission = { id: job.id, timelineVersion: submittedVersion };
+    if (!jobs.has(job.id)) applyJobs([job]);
+    showStatus(`Job ${job.id} queued.`);
+    monitorJobs();
   } catch (error) {
-    showStatus(error.message || 'Could not render the preview.', true);
+    showStatus(error.message || 'Could not queue the preview.', true);
   } finally {
     pending = undefined;
     refreshControls();
@@ -237,14 +324,17 @@ resetButton.addEventListener('click', resetTimeline);
 
 async function loadDemo() {
   try {
-    const [demoResponse, revisionsResponse] = await Promise.all([fetch('/api/demo'), fetch('/api/revisions')]);
-    if (!demoResponse.ok || !revisionsResponse.ok) throw new Error();
-    demo = await demoResponse.json();
-    revisions = await revisionsResponse.json();
+    const [initialDemo, initialRevisions, initialJobs] = await Promise.all([
+      getJSON('/api/demo'), getJSON('/api/revisions'), getJSON('/api/jobs'),
+    ]);
+    demo = initialDemo;
+    revisions = initialRevisions;
     drawSources();
     resetTimeline();
     drawHistory();
+    applyJobs(initialJobs);
     if (revisions.length > 0) await openRevision(revisions[0]);
+    monitorJobs();
   } catch {
     showStatus('Could not load the project. Check the editor server log.', true);
   }
