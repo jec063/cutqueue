@@ -86,7 +86,7 @@ def source_hash(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def segment_key(clip: Clip, digest: str, ffmpeg_version: str) -> str:
+def segment_key(clip: Clip, digest: str, ffmpeg_version: str, input_options: tuple[str, ...] = ()) -> str:
     settings = {
         "version": 1,
         "ffmpeg": ffmpeg_version,
@@ -95,6 +95,8 @@ def segment_key(clip: Clip, digest: str, ffmpeg_version: str) -> str:
         "encode": ENCODE_OPTIONS,
         "mp4": MP4_OPTIONS,
     }
+    if input_options:
+        settings["input"] = input_options
     payload = {
         "source_sha256": digest,
         "start": clip.start.as_integer_ratio(),
@@ -114,7 +116,9 @@ def temporary_path(directory: Path, suffix: str):
         path.unlink(missing_ok=True)
 
 
-def encode_segment(clip: Clip, target: Path, signature: tuple[int, int, int, int, int]) -> None:
+def encode_segment(
+    clip: Clip, target: Path, signature: tuple[int, int, int, int, int], input_options: tuple[str, ...] = (),
+) -> None:
     first, stop = time_to_frame(clip.start), time_to_frame(clip.end)
     frame_count = stop - first
     filters = (
@@ -123,7 +127,7 @@ def encode_segment(clip: Clip, target: Path, signature: tuple[int, int, int, int
     )
     with temporary_path(target.parent, ".mp4") as temp:
         ffmpeg(
-            "-y", "-i", str(clip.source), *VIDEO_ONLY, "-vf", filters,
+            "-y", *input_options, "-i", str(clip.source), *VIDEO_ONLY, "-vf", filters,
             "-frames:v", str(frame_count), *ENCODE_OPTIONS, *MP4_OPTIONS, str(temp),
         )
         probe = json.loads(run(
@@ -159,7 +163,9 @@ def assemble(segments: list[Path], cache: Path, output: Path) -> None:
         temp.replace(output)
 
 
-def render(edit_list: Path, output: Path, cache: Path) -> dict[str, int]:
+def render(
+    edit_list: Path, output: Path, cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None,
+) -> dict[str, int]:
     clips = read_edit_list(edit_list)
     cache, output = cache.resolve(), output.resolve()
     if output.suffix.lower() != ".mp4":
@@ -178,11 +184,12 @@ def render(edit_list: Path, output: Path, cache: Path) -> dict[str, int]:
             hashes[signature] = source_hash(clip.source)
         if source_signature(clip.source) != signature:
             raise ValueError(f"source changed during hashing: {clip.source}")
-        segment = cache / f"{segment_key(clip, hashes[signature], ffmpeg_version)}.mp4"
+        input_options = source_options.get(clip.source, ()) if source_options else ()
+        segment = cache / f"{segment_key(clip, hashes[signature], ffmpeg_version, input_options)}.mp4"
         if segment.is_file():
             counts["reused"] += 1
         else:
-            encode_segment(clip, segment, signature)
+            encode_segment(clip, segment, signature, input_options)
             counts["encoded"] += 1
         segments.append(segment)
 

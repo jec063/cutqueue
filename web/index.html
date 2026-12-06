@@ -22,7 +22,12 @@
   <main>
     <div class="workspace">
       <section class="panel sources-panel" aria-labelledby="sources-title">
-        <h2 id="sources-title">Source clips</h2>
+        <div class="panel-heading">
+          <h2 id="sources-title">Source clips</h2>
+          <button id="import" type="button" disabled>Import clip</button>
+        </div>
+        <input id="source-file" type="file" accept=".mp4,.mov,video/mp4,video/quicktime" hidden>
+        <p id="import-status" class="status" role="status"></p>
         <ul id="sources" class="sources"></ul>
       </section>
 

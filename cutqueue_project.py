@@ -8,6 +8,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from cutqueue import DEMO_COLORS, generate_demo, render, temporary_path
+from cutqueue_media import MOV_INPUT, MediaLibrary
 
 
 JOB_STATUS_QUERY = """
@@ -45,6 +46,7 @@ class Project:
                 )
             """)
             database.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, id)")
+        self.media = MediaLibrary(self.sources, self.database)
 
     def prepare_sources(self):
         if not self.sources.exists():
@@ -89,7 +91,8 @@ class Project:
             temporary_path(self.directory, ".mp4") as output,
         ):
             edit.write_text(timeline, encoding="utf-8")
-            counts = render(edit, output, self.cache)
+            source_options = {(self.sources / source).resolve(): MOV_INPUT for source in self.media.sources()}
+            counts = render(edit, output, self.cache, source_options=source_options)
             preview = output.read_bytes()
             with closing(sqlite3.connect(self.database)) as database, database:
                 revision_id = database.execute(

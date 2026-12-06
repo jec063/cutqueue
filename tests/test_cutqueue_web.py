@@ -2,12 +2,14 @@ from contextlib import contextmanager
 from http import HTTPStatus
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from cutqueue import render
@@ -88,11 +90,11 @@ class EditorTest(unittest.TestCase):
         started = Event()
         release = Event()
 
-        def blocked_render(*args):
+        def blocked_render(*args, **kwargs):
             started.set()
             if not release.wait(10):
                 raise RuntimeError("Test did not release the renderer")
-            return render(*args)
+            return render(*args, **kwargs)
 
         with self.request("/api/demo") as response:
             a, b, c = json.load(response)["clips"]
@@ -140,7 +142,7 @@ class EditorTest(unittest.TestCase):
 
     def test_invalid_edits_cannot_render_files_or_create_cache(self):
         cases = (
-            ({"source": "../A.mp4", "start": 0, "end": 1}, "demo sources"),
+            ({"source": "../A.mp4", "start": 0, "end": 1}, "media library"),
             ({"source": "A.mp4", "start": 2, "end": 1}, "at least one frame"),
             ({"source": "A.mp4", "start": 0, "end": 4}, "at least one frame"),
             ({"source": "A.mp4", "start": True, "end": 1}, "numeric trim times"),
@@ -194,6 +196,67 @@ class EditorTest(unittest.TestCase):
                 self.assertEqual(
                     {path.name: path.stat().st_mtime_ns for path in (project / "cache").iterdir()}, segments,
                 )
+
+    def upload(self, filename, data):
+        query = urlencode({"name": filename})
+        request = Request(self.base_url + f"/api/sources?{query}", data, {"Content-Type": "application/octet-stream"})
+        return urlopen(request, timeout=10)
+
+    def test_imported_video_survives_restart_and_reuses_normalized_segments(self):
+        with TemporaryDirectory(prefix="cutqueue-import-") as directory:
+            project = Path(directory) / "project"
+            media = Path(directory) / "original.mov"
+            subprocess.run((
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=yellow:s=640x360:r=24:d=2.25",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2.5",
+                "-c:v", "libx264", "-threads:v", "2", "-c:a", "aac", str(media),
+            ), check=True, capture_output=True)
+            data = media.read_bytes()
+            with running_editor(project) as self.base_url:
+                with self.upload("My café clip.MOV", data) as response:
+                    self.assertEqual(response.status, HTTPStatus.CREATED)
+                    imported = json.load(response)
+                source = imported["source"]
+                self.assertEqual(imported["details"]["label"], "My café clip.MOV")
+                self.assertEqual(imported["details"]["duration"], 2.266667)
+                self.assertEqual((project / "sources" / source).read_bytes(), data)
+                with self.upload("same contents.mov", data) as response:
+                    self.assertEqual(response.status, HTTPStatus.OK)
+                    self.assertEqual(json.load(response), imported)
+                with self.request(imported["details"]["thumbnail"]) as response:
+                    self.assertEqual(response.headers.get_content_type(), "image/jpeg")
+                    self.assertTrue(response.read().startswith(b"\xff\xd8"))
+                with self.request("/api/demo") as response:
+                    a = json.load(response)["clips"][0]
+                footage = {"source": source, "start": 0, "end": imported["details"]["duration"]}
+                first = self.wait_for_job(self.submit_job([a, footage]))
+                self.assertEqual((first["status"], first["encoded"]), ("succeeded", 2))
+
+            with running_editor(project) as self.base_url:
+                with self.request("/api/demo") as response:
+                    self.assertEqual(json.load(response)["sources"][source], imported["details"])
+                second = self.wait_for_job(self.submit_job([footage, a]))
+                self.assertEqual((second["status"], second["reused"], second["encoded"]), ("succeeded", 2, 0))
+                third = self.wait_for_job(self.submit_job([{**footage, "end": 1}, a]))
+                self.assertEqual((third["status"], third["reused"], third["encoded"]), ("succeeded", 1, 1))
+                with self.request(f'/api/revisions/{third["revision_id"]}/preview.mp4') as response:
+                    preview = Path(directory) / "preview.mp4"
+                    preview.write_bytes(response.read())
+                probe = subprocess.check_output((
+                    "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,nb_frames", "-of", "json", str(preview),
+                ))
+                self.assertEqual(json.loads(probe)["streams"], [{"codec_type": "video", "nb_frames": "75"}])
+
+    def test_invalid_imports_leave_no_catalog_entries_or_temporary_files(self):
+        for name in ("../sample.mp4", "sample.mkv", "unreadable.mp4"):
+            with self.subTest(name=name):
+                with self.assertRaises(HTTPError) as caught:
+                    self.upload(name, b"invalid movie")
+                with caught.exception as response:
+                    self.assertEqual(response.code, HTTPStatus.UNPROCESSABLE_ENTITY)
+        with self.request("/api/demo") as response:
+            self.assertEqual(list(json.load(response)["sources"]), ["A.mp4", "B.mp4", "C.mp4"])
+        self.assertEqual(list(self.workspace.rglob(".cutqueue-*")), [])
 
 
 if __name__ == "__main__":

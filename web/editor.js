@@ -6,6 +6,9 @@ const form = document.querySelector('#edit-form');
 const controls = document.querySelector('#edit-controls');
 const renderButton = document.querySelector('#render');
 const resetButton = document.querySelector('#reset');
+const importButton = document.querySelector('#import');
+const fileInput = document.querySelector('#source-file');
+const importStatus = document.querySelector('#import-status');
 const status = document.querySelector('#status');
 const preview = document.querySelector('#preview');
 const results = document.querySelector('#results');
@@ -61,22 +64,36 @@ function refreshControls() {
   }
 }
 
+function sourceTitle(source) {
+  return source.thumbnail ? source.label : `Clip ${source.label}`;
+}
+
 function drawSources() {
+  const rows = [];
   for (const [filename, source] of Object.entries(demo.sources)) {
     const row = make('li', 'source');
-    const swatch = make('span', 'source-swatch', source.label);
-    swatch.style.setProperty('--clip-color', source.color);
-    swatch.setAttribute('aria-hidden', 'true');
+    const swatch = source.thumbnail ? make('img', 'source-swatch') : make('span', 'source-swatch', source.label);
+    if (source.thumbnail) {
+      swatch.src = source.thumbnail;
+      swatch.alt = '';
+    } else {
+      swatch.style.setProperty('--clip-color', source.color);
+      swatch.setAttribute('aria-hidden', 'true');
+    }
+    const title = sourceTitle(source);
     const details = make('div', 'source-details');
-    details.append(make('strong', '', `Clip ${source.label}`), make('span', '', `${source.duration.toFixed(2)} s`));
-    const add = makeButton('+', `Add clip ${source.label}`, () => {
+    const name = make('strong', '', title);
+    name.title = title;
+    details.append(name, make('span', '', `${source.duration.toFixed(2)} s`));
+    const add = makeButton('+', `Add ${title}`, () => {
       clips.push({ source: filename, start: 0, end: source.duration });
       drawTimeline();
       timelineChanged();
     });
     row.append(swatch, details, add);
-    sourcesList.append(row);
+    rows.push(row);
   }
+  sourcesList.replaceChildren(...rows);
 }
 
 function trimField(clip, property, label, position, duration) {
@@ -110,8 +127,9 @@ function drawTimeline() {
     const source = demo.sources[clip.source];
     const position = index + 1;
     const card = make('li', 'timeline-clip');
-    card.style.setProperty('--clip-color', source.color);
-    const heading = make('h3', '', `Clip ${source.label}`);
+    card.style.setProperty('--clip-color', source.color ?? 'var(--accent)');
+    const heading = make('h3', '', sourceTitle(source));
+    heading.title = sourceTitle(source);
     heading.tabIndex = -1;
     const actions = make('div', 'clip-actions');
     const left = makeButton('←', `Move clip ${position} left`, () => moveClip(index, -1));
@@ -233,6 +251,45 @@ async function getJSON(path) {
   return response.json();
 }
 
+async function loadMissingSources(saved) {
+  if (!saved.some(revision => revision.clips.some(clip => !demo.sources[clip.source]))) return;
+  const updated = await getJSON('/api/demo');
+  demo.sources = { ...demo.sources, ...updated.sources };
+  drawSources();
+  refreshControls();
+}
+
+importButton.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', async () => {
+  const [file] = fileInput.files;
+  if (!file) return;
+  importButton.disabled = true;
+  importStatus.classList.remove('error');
+  importStatus.textContent = `Importing ${file.name}…`;
+  try {
+    const query = new URLSearchParams({ name: file.name });
+    const response = await fetch(`/api/sources?${query}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    const imported = await response.json();
+    if (!response.ok) throw new Error(imported.error);
+    demo.sources[imported.source] = imported.details;
+    drawSources();
+    refreshControls();
+    importStatus.textContent = response.status === 201
+      ? `Added ${imported.details.label} to source clips.`
+      : `${imported.details.label} is already in this project.`;
+  } catch (error) {
+    importStatus.classList.add('error');
+    importStatus.textContent = error.message || 'Could not import the video.';
+  } finally {
+    fileInput.value = '';
+    importButton.disabled = false;
+  }
+});
+
 function hasActiveJobs() {
   return [...jobs.values()].some(job => job.status === 'queued' || job.status === 'running');
 }
@@ -275,7 +332,9 @@ async function monitorJobs() {
       try {
         applyJobs(await getJSON('/api/jobs'));
         if (hasNewRevisions()) {
-          revisions = await getJSON('/api/revisions');
+          const saved = await getJSON('/api/revisions');
+          await loadMissingSources(saved);
+          revisions = saved;
           drawHistory();
         }
         await showCompletedSubmission();
@@ -331,8 +390,10 @@ async function loadDemo() {
     revisions = initialRevisions;
     drawSources();
     resetTimeline();
+    await loadMissingSources(revisions);
     drawHistory();
     applyJobs(initialJobs);
+    importButton.disabled = false;
     if (revisions.length > 0) await openRevision(revisions[0]);
     monitorJobs();
   } catch {

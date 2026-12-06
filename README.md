@@ -68,11 +68,15 @@ The editor queues a snapshot of the current timeline and lets you continue editi
 
 The worker saves each completed preview, edit list, and cache counts together in SQLite. The editor opens the newest saved revision on reload. You can reopen an older cut and queue changes as a new revision. **Reset timeline** restores the initial edit.
 
-The project directory defaults to `.cutqueue-project` in the current directory and contains the generated demo sources, segment cache, and SQLite files. The renderer CLI supports edit lists that reference your own media files.
+### Use your own footage
+
+Click **Import clip** and select an MP4 or MOV video up to 256 MiB. CutQueue copies the file into the project and shows a thumbnail and its usable video duration in seconds. Click **+** beside the clip to add it to the timeline. You can trim and reorder it alongside the demo clips. The preview uses the first video track and is silent.
+
+The project directory defaults to `.cutqueue-project` and contains the demo footage, imported originals, segment cache, and SQLite files. Imported clips and saved revisions are available when you restart with the same project directory. Importing an identical file again reuses the existing source, even under a different filename. The renderer CLI continues to support edit lists that reference media files directly.
 
 ### Queue API
 
-`POST /api/jobs` accepts the demo edit-list format and returns `202 Accepted` with the job ID. `GET /api/jobs` lists jobs, and `GET /api/jobs/<id>` reports a job's status, revision ID and cache counts on success, or an error on failure. Fetch a completed preview at `GET /api/revisions/<id>/preview.mp4` using its revision ID. The original `POST /api/render` endpoint submits to the same queue, waits, and returns the MP4.
+`POST /api/jobs` accepts the edit-list format and returns `202 Accepted` with the job ID. Use the source IDs from `GET /api/demo` when referencing imported footage. `GET /api/jobs` lists jobs, and `GET /api/jobs/<id>` reports a job's status, revision ID and cache counts on success, or an error on failure. Fetch a completed preview at `GET /api/revisions/<id>/preview.mp4` using its revision ID. The original `POST /api/render` endpoint submits to the same queue, waits, and returns the MP4.
 
 ## Tests
 
@@ -80,4 +84,4 @@ The project directory defaults to `.cutqueue-project` in the current directory a
 python3 -m unittest discover -s tests -v
 ```
 
-The renderer integration tests decode the rendered frames to check clip sequence, verify timing and format with ffprobe, and assert cache counts. The editor integration tests also check asynchronous submission, job ordering, failure handling, and recovery across a restart.
+The renderer integration tests decode the rendered frames to check clip sequence, verify timing and format with ffprobe, and assert cache counts. The editor integration tests also check queue recovery, invalid uploads, import deduplication, and cache reuse with imported clips after a restart.
