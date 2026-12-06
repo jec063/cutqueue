@@ -187,6 +187,20 @@ function drawHistory() {
   refreshControls();
 }
 
+function showDiagnostics(diagnostics) {
+  document.querySelector('#diagnostics').hidden = !diagnostics;
+  if (!diagnostics) return;
+  const total = diagnostics.reused_frames + diagnostics.encoded_frames;
+  document.querySelector('#frames-reused').textContent = `${diagnostics.reused_frames} of ${total} frames reused`;
+  document.querySelector('#frames-encoded').textContent = `${diagnostics.encoded_frames} frames encoded`;
+  const progress = document.querySelector('#reuse-progress');
+  progress.max = total;
+  progress.value = diagnostics.reused_frames;
+  document.querySelector('#normalize-time').textContent = `${diagnostics.normalize_ms.toFixed(1)} ms`;
+  document.querySelector('#assemble-time').textContent = `${diagnostics.assemble_ms.toFixed(1)} ms`;
+  document.querySelector('#render-time').textContent = `${diagnostics.total_ms.toFixed(1)} ms`;
+}
+
 function showPreview(blob, revision) {
   const nextUrl = URL.createObjectURL(blob);
   if (previewUrl) URL.revokeObjectURL(previewUrl);
@@ -198,6 +212,7 @@ function showPreview(blob, revision) {
   document.querySelector('#encoded').textContent = revision.encoded;
   document.querySelector('#preview-duration').textContent = '';
   results.hidden = false;
+  showDiagnostics(revision.diagnostics);
   previewRevision = revision.id;
   for (const button of historyList.querySelectorAll('button')) {
     button.setAttribute('aria-current', Number(button.dataset.revision) === revision.id ? 'true' : 'false');

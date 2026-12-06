@@ -49,6 +49,18 @@ printf 'Open the previews in %s\n' "$demo_dir"
 
 The third edit changes B's end from 2.0 to 1.5 seconds while keeping the other trims and the order from the second edit.
 
+### Measure render work
+
+Add `--diagnostics` to each `render` command above to report output frames reused and encoded, plus wall-clock milliseconds spent normalizing new segments, assembling the MP4, and running the full renderer. Normalization includes encoding and validating new segments. The total also includes edit-list loading, source hashing, and cache lookups.
+
+| Timeline | Frames reused | Frames encoded |
+| --- | ---: | ---: |
+| A → B → C | 0 | 135 |
+| C → A → B | 135 | 0 |
+| C → A → B with a shorter B | 90 | 30 |
+
+Frame counts use the 30 fps preview grid and count each appearance of a segment in the timeline. Run timings vary with media, hardware, and system load.
+
 ## Local timeline editor
 
 From the repository root, start the editor with `python3 -m cutqueue_web` and open `http://127.0.0.1:3000` in a browser that plays H.264 MP4. Use `--port` to choose a different local port. The editor uses the same Python and FFmpeg setup as the CLI.
@@ -66,7 +78,7 @@ python3 -m cutqueue_web --project-dir "$(mktemp -d)"
 
 The editor queues a snapshot of the current timeline and lets you continue editing while the worker renders. **Render queue** shows which jobs are queued, rendering, saved, or failed. The local worker renders one job at a time in submission order so later jobs can reuse segments from earlier jobs. Queued and interrupted jobs resume when you restart with the same project directory. Each project supports one running worker.
 
-The worker saves each completed preview, edit list, and cache counts together in SQLite. The editor opens the newest saved revision on reload. You can reopen an older cut and queue changes as a new revision. **Reset timeline** restores the initial edit.
+The worker saves each completed preview, edit list, and render diagnostics together in SQLite. The preview panel shows frame reuse and timing from the original render of each saved revision. Revisions saved before diagnostics were introduced show segment counts. The editor opens the newest saved revision on reload. You can reopen an older cut and queue changes as a new revision. **Reset timeline** restores the initial edit.
 
 ### Use your own footage
 

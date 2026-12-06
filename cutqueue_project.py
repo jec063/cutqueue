@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from cutqueue import DEMO_COLORS, generate_demo, render, temporary_path
+from cutqueue import DEMO_COLORS, generate_demo, render_with_diagnostics, temporary_path
 from cutqueue_media import MOV_INPUT, MediaLibrary
 
 
@@ -43,6 +43,12 @@ class Project:
                     status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
                     revision_id INTEGER REFERENCES revisions(id),
                     error TEXT
+                )
+            """)
+            database.execute("""
+                CREATE TABLE IF NOT EXISTS render_diagnostics (
+                    revision_id INTEGER PRIMARY KEY REFERENCES revisions(id),
+                    diagnostics_json TEXT NOT NULL
                 )
             """)
             database.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, id)")
@@ -92,13 +98,17 @@ class Project:
         ):
             edit.write_text(timeline, encoding="utf-8")
             source_options = {(self.sources / source).resolve(): MOV_INPUT for source in self.media.sources()}
-            counts = render(edit, output, self.cache, source_options=source_options)
+            counts, diagnostics = render_with_diagnostics(edit, output, self.cache, source_options=source_options)
             preview = output.read_bytes()
             with closing(sqlite3.connect(self.database)) as database, database:
                 revision_id = database.execute(
                     "INSERT INTO revisions (edit_json, reused, encoded, preview) VALUES (?, ?, ?, ?)",
                     (timeline, counts["reused"], counts["encoded"], preview),
                 ).lastrowid
+                database.execute(
+                    "INSERT INTO render_diagnostics (revision_id, diagnostics_json) VALUES (?, ?)",
+                    (revision_id, json.dumps(diagnostics)),
+                )
                 database.execute(
                     "UPDATE jobs SET status = 'succeeded', revision_id = ? WHERE id = ?",
                     (revision_id, job_id),
@@ -121,11 +131,18 @@ class Project:
 
     def revisions(self):
         with closing(sqlite3.connect(self.database)) as database:
-            rows = database.execute("SELECT id, edit_json, reused, encoded FROM revisions ORDER BY id DESC")
-            return [
-                {"id": revision_id, "clips": json.loads(edit_json)["clips"], "reused": reused, "encoded": encoded}
-                for revision_id, edit_json, reused, encoded in rows
-            ]
+            rows = database.execute("""
+                SELECT id, edit_json, reused, encoded, diagnostics_json
+                FROM revisions LEFT JOIN render_diagnostics ON revisions.id = render_diagnostics.revision_id
+                ORDER BY id DESC
+            """)
+            revisions = []
+            for revision_id, edit_json, reused, encoded, diagnostics_json in rows:
+                revision = {"id": revision_id, "clips": json.loads(edit_json)["clips"], "reused": reused, "encoded": encoded}
+                if diagnostics_json is not None:
+                    revision["diagnostics"] = json.loads(diagnostics_json)
+                revisions.append(revision)
+            return revisions
 
     def saved_preview(self, revision_id: str | int) -> bytes | None:
         with closing(sqlite3.connect(self.database)) as database:
