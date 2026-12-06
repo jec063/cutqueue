@@ -48,6 +48,18 @@
           <span><strong id="encoded">0</strong> encoded</span>
           <span id="preview-duration"></span>
         </div>
+        <div id="diagnostics" class="diagnostics" hidden>
+          <div class="frame-counts">
+            <strong id="frames-reused"></strong>
+            <span id="frames-encoded"></span>
+          </div>
+          <progress id="reuse-progress" aria-hidden="true" value="0" max="1"></progress>
+          <dl class="render-times">
+            <div><dt>Normalize</dt><dd id="normalize-time"></dd></div>
+            <div><dt>Assemble</dt><dd id="assemble-time"></dd></div>
+            <div><dt>Render total</dt><dd id="render-time"></dd></div>
+          </dl>
+        </div>
         <p id="status" class="status" role="status">Loading demo clips…</p>
       </section>
     </div>

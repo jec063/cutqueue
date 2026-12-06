@@ -61,15 +61,22 @@ class RendererTest(unittest.TestCase):
 
     def test_demo_renders_reordered_and_retrimmed_timeline(self):
         cases = (
-            ("abc", {"reused": 0, "encoded": 3}, "A" * 45 + "B" * 45 + "C" * 45),
-            ("cab", {"reused": 3, "encoded": 0}, "C" * 45 + "A" * 45 + "B" * 45),
-            ("cab-trimmed", {"reused": 2, "encoded": 1}, "C" * 45 + "A" * 45 + "B" * 30),
+            ("abc", {"reused": 0, "encoded": 3}, "A" * 45 + "B" * 45 + "C" * 45, 0),
+            ("cab", {"reused": 3, "encoded": 0}, "C" * 45 + "A" * 45 + "B" * 45, 135),
+            ("cab-trimmed", {"reused": 2, "encoded": 1}, "C" * 45 + "A" * 45 + "B" * 30, 90),
         )
-        for name, counts, frames in cases:
+        for name, counts, frames, reused_frames in cases:
             with self.subTest(edit=name):
                 output = self.directory / f"{name}-preview.mp4"
-                result = cli("render", self.directory / f"{name}.json", output, "--cache-dir", self.cache)
-                self.assertEqual(json.loads(result.stdout), counts)
+                result = cli("render", self.directory / f"{name}.json", output, "--cache-dir", self.cache, "--diagnostics")
+                reported = json.loads(result.stdout)
+                diagnostics = reported.pop("diagnostics")
+                self.assertEqual(reported, counts)
+                self.assertEqual(diagnostics["reused_frames"], reused_frames)
+                self.assertEqual(diagnostics["encoded_frames"], len(frames) - reused_frames)
+                self.assertEqual(diagnostics["normalize_ms"] > 0, counts["encoded"] > 0)
+                self.assertGreater(diagnostics["assemble_ms"], 0)
+                self.assertGreaterEqual(diagnostics["total_ms"], diagnostics["normalize_ms"] + diagnostics["assemble_ms"])
                 self.assert_preview(output, frames)
         self.assertEqual(len(list(self.cache.iterdir())), 4)
 

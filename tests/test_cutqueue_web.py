@@ -1,8 +1,9 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http import HTTPStatus
 import json
 from pathlib import Path
 import subprocess
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -12,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from cutqueue import render
+from cutqueue import render_with_diagnostics
 from cutqueue_project import Project
 from cutqueue_web import EditorServer
 
@@ -61,6 +62,8 @@ class EditorTest(unittest.TestCase):
         with self.request("/api/revisions") as response:
             revisions = json.load(response)
         self.assertEqual([revision["id"] for revision in revisions], [3, 2, 1])
+        diagnostics = revisions[0].pop("diagnostics")
+        self.assertEqual((diagnostics["reused_frames"], diagnostics["encoded_frames"]), (90, 30))
         self.assertEqual(revisions[0], {"id": 3, "clips": cases[2][0], "reused": 2, "encoded": 1})
         self.assertEqual(len(list((self.workspace / "cache").iterdir())), 4)
         self.assertEqual(list(self.workspace.rglob(".cutqueue-*")), [])
@@ -94,11 +97,11 @@ class EditorTest(unittest.TestCase):
             started.set()
             if not release.wait(10):
                 raise RuntimeError("Test did not release the renderer")
-            return render(*args, **kwargs)
+            return render_with_diagnostics(*args, **kwargs)
 
         with self.request("/api/demo") as response:
             a, b, c = json.load(response)["clips"]
-        with patch("cutqueue_project.render", side_effect=blocked_render):
+        with patch("cutqueue_project.render_with_diagnostics", side_effect=blocked_render):
             try:
                 first = self.submit_job([a, b, c])
                 self.assertTrue(started.wait(5))
@@ -126,7 +129,7 @@ class EditorTest(unittest.TestCase):
     def test_failed_job_does_not_save_a_revision_or_stop_the_worker(self):
         with self.request("/api/demo") as response:
             clips = json.load(response)["clips"]
-        with patch("cutqueue_project.render", side_effect=RuntimeError("simulated FFmpeg failure")):
+        with patch("cutqueue_project.render_with_diagnostics", side_effect=RuntimeError("simulated FFmpeg failure")):
             with self.assertLogs("cutqueue_worker", level="ERROR"):
                 failure = self.wait_for_job(self.submit_job(clips))
         self.assertEqual(failure["status"], "failed")
@@ -169,6 +172,8 @@ class EditorTest(unittest.TestCase):
                 with self.request("/api/render", {"clips": [a, b, c]}) as response:
                     self.assertEqual(response.headers["X-CutQueue-Revision"], "1")
                     original = response.read()
+                with self.request("/api/revisions") as response:
+                    saved_revision = json.load(response)[0]
                 segments = {path.name: path.stat().st_mtime_ns for path in (project / "cache").iterdir()}
 
             # Simulate the database state left by a process that exits mid-render.
@@ -192,10 +197,33 @@ class EditorTest(unittest.TestCase):
                                  ("succeeded", 2, 3, 0))
                 self.assertEqual((later["status"], later["revision_id"]), ("succeeded", 3))
                 with self.request("/api/revisions") as response:
-                    self.assertEqual(json.load(response)[-1], {"id": 1, "clips": [a, b, c], "reused": 0, "encoded": 3})
+                    self.assertEqual(json.load(response)[-1], saved_revision)
                 self.assertEqual(
                     {path.name: path.stat().st_mtime_ns for path in (project / "cache").iterdir()}, segments,
                 )
+
+    def test_older_revision_remains_playable_after_diagnostics_schema_is_added(self):
+        with TemporaryDirectory(prefix="cutqueue-editor-upgrade-") as directory:
+            project = Path(directory)
+            original = (self.workspace / "sources" / "A.mp4").read_bytes()
+            clips = [{"source": "A.mp4", "start": 0, "end": 3}]
+            with closing(sqlite3.connect(project / "revisions.sqlite3")) as database, database:
+                database.execute("""
+                    CREATE TABLE revisions (
+                        id INTEGER PRIMARY KEY, edit_json TEXT NOT NULL, reused INTEGER NOT NULL,
+                        encoded INTEGER NOT NULL, preview BLOB NOT NULL
+                    )
+                """)
+                database.execute("INSERT INTO revisions VALUES (1, ?, 0, 1, ?)", (json.dumps({"clips": clips}), original))
+            with running_editor(project) as self.base_url:
+                with self.request("/api/revisions") as response:
+                    self.assertEqual(json.load(response), [{"id": 1, "clips": clips, "reused": 0, "encoded": 1}])
+                with self.request("/api/revisions/1/preview.mp4") as response:
+                    self.assertEqual(response.read(), original)
+                new = self.wait_for_job(self.submit_job(clips))
+                self.assertEqual((new["status"], new["revision_id"]), ("succeeded", 2))
+                with self.request("/api/revisions") as response:
+                    self.assertEqual(json.load(response)[0]["diagnostics"]["encoded_frames"], 90)
 
     def upload(self, filename, data):
         query = urlencode({"name": filename})

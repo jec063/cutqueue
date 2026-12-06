@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import NamedTemporaryFile
+from time import perf_counter_ns
 
 
 WIDTH, HEIGHT, FPS = 320, 180, 30
@@ -166,6 +167,14 @@ def assemble(segments: list[Path], cache: Path, output: Path) -> None:
 def render(
     edit_list: Path, output: Path, cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None,
 ) -> dict[str, int]:
+    counts, _ = render_with_diagnostics(edit_list, output, cache, source_options=source_options)
+    return counts
+
+
+def render_with_diagnostics(
+    edit_list: Path, output: Path, cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None,
+) -> tuple[dict[str, int], dict[str, int | float]]:
+    started = perf_counter_ns()
     clips = read_edit_list(edit_list)
     cache, output = cache.resolve(), output.resolve()
     if output.suffix.lower() != ".mp4":
@@ -178,6 +187,7 @@ def render(
     segments = []
     hashes = {}
     counts = {"reused": 0, "encoded": 0}
+    reused_frames = encoded_frames = normalize_ns = 0
     for clip in clips:
         signature = source_signature(clip.source)
         if signature not in hashes:
@@ -186,15 +196,28 @@ def render(
             raise ValueError(f"source changed during hashing: {clip.source}")
         input_options = source_options.get(clip.source, ()) if source_options else ()
         segment = cache / f"{segment_key(clip, hashes[signature], ffmpeg_version, input_options)}.mp4"
+        frames = time_to_frame(clip.end) - time_to_frame(clip.start)
         if segment.is_file():
             counts["reused"] += 1
+            reused_frames += frames
         else:
+            normalize_started = perf_counter_ns()
             encode_segment(clip, segment, signature, input_options)
+            normalize_ns += perf_counter_ns() - normalize_started
             counts["encoded"] += 1
+            encoded_frames += frames
         segments.append(segment)
 
+    assemble_started = perf_counter_ns()
     assemble(segments, cache, output)
-    return counts
+    finished = perf_counter_ns()
+    return counts, {
+        "reused_frames": reused_frames,
+        "encoded_frames": encoded_frames,
+        "normalize_ms": normalize_ns / 1_000_000,
+        "assemble_ms": (finished - assemble_started) / 1_000_000,
+        "total_ms": (finished - started) / 1_000_000,
+    }
 
 
 def generate_demo(directory: Path) -> None:
@@ -234,11 +257,15 @@ def main() -> None:
     render_parser.add_argument("edit_list", type=Path)
     render_parser.add_argument("output", type=Path)
     render_parser.add_argument("--cache-dir", type=Path, default=Path(".cutqueue-cache"))
+    render_parser.add_argument("--diagnostics", action="store_true", help="include frame counts and phase timings")
     args = parser.parse_args()
 
     try:
         if args.command == "generate-demo":
             generate_demo(args.directory)
+        elif args.diagnostics:
+            counts, diagnostics = render_with_diagnostics(args.edit_list, args.output, args.cache_dir)
+            print(json.dumps({**counts, "diagnostics": diagnostics}))
         else:
             print(json.dumps(render(args.edit_list, args.output, args.cache_dir)))
     except (OSError, ValueError, RuntimeError) as error:
