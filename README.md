@@ -4,7 +4,7 @@ CutQueue is a local video editor that reuses unchanged segments when you reorder
 
 ![36-second demo of moving clip C to the start of the cut, playing the reordered preview, and showing 3 reused and 0 encoded](docs/demo.gif)
 
-[Download the 36-second demo as an MP4](https://github.com/jec063/cutqueue/releases/download/v0.1.0/cutqueue-demo.mp4)
+[View or download the 36-second MP4](docs/demo.mp4)
 
 ## Setup
 
