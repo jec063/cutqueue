@@ -1,6 +1,10 @@
 # CutQueue
 
-CutQueue renders a local video preview from a JSON edit list. It caches normalized segments so a timeline reorder can reuse every segment, and a trim change only encodes the affected segment. Previews are assembled with FFmpeg's concat demuxer and video stream copy.
+CutQueue is a local video editor that reuses unchanged segments when you reorder clips or adjust trims.
+
+![36-second demo of moving clip C to the start of the cut, playing the reordered preview, and showing 3 reused and 0 encoded](docs/demo.gif)
+
+[Download the 36-second demo as an MP4](https://github.com/jec063/cutqueue/releases/download/v0.1.0/cutqueue-demo.mp4)
 
 ## Setup
 
@@ -61,6 +65,25 @@ Add `--diagnostics` to each `render` command above to report output frames reuse
 
 Frame counts use the 30 fps preview grid and count each appearance of a segment in the timeline. Run timings vary with media, hardware, and system load.
 
+### Cache benchmark
+
+The shared cache reduced the median end-to-end time for this three-edit sequence from **2.00 s to 1.19 s**, a **40.4% reduction**. It reduced encoding from **390 to 165 frames**. The reorder alone went from **676 ms to 178 ms** and encoded zero frames.
+
+| Edit | Fresh cache time | Frames encoded | Shared cache time | Frames encoded |
+| --- | ---: | ---: | ---: | ---: |
+| A → B → C | 654 ms | 135 | 667 ms | 135 |
+| C → A → B | 676 ms | 135 | 178 ms | 0 |
+| C → A → B with a shorter B | 651 ms | 120 | 330 ms | 30 |
+| Full sequence | 2,004 ms | 390 | 1,194 ms | 165 |
+
+```sh
+python3 scripts/benchmark_cache.py --runs 7
+```
+
+The benchmark uses the same synthetic inputs and edit lists for both cache policies. The fresh-cache policy starts each preview with an empty segment cache. The shared-cache policy starts empty and carries the cache across all three revisions. It alternates policy order across trials and times from CLI launch through MP4 output and process exit. Source generation happens before timing. The full-sequence row is the median of the sequence totals.
+
+These measurements come from seven paired trials on a Linux cloud instance with a four-vCPU quota, Python 3.12.14, and FFmpeg 7.1.5.
+
 ## Local timeline editor
 
 From the repository root, start the editor with `python3 -m cutqueue_web` and open `http://127.0.0.1:3000` in a browser that plays H.264 MP4. Use `--port` to choose a different local port. The editor uses the same Python and FFmpeg setup as the CLI.
@@ -91,6 +114,8 @@ The project directory defaults to `.cutqueue-project` and contains the demo foot
 `POST /api/jobs` accepts the edit-list format and returns `202 Accepted` with the job ID. Use the source IDs from `GET /api/demo` when referencing imported footage. `GET /api/jobs` lists jobs, and `GET /api/jobs/<id>` reports a job's status, revision ID and cache counts on success, or an error on failure. Fetch a completed preview at `GET /api/revisions/<id>/preview.mp4` using its revision ID. The original `POST /api/render` endpoint submits to the same queue, waits, and returns the MP4.
 
 ## Tests
+
+[![GitHub Actions integration tests](https://github.com/jec063/cutqueue/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/jec063/cutqueue/actions/workflows/tests.yml)
 
 ```sh
 python3 -m unittest discover -s tests -v
