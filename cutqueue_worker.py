@@ -4,11 +4,11 @@ import logging
 import sqlite3
 from threading import Condition, Thread
 
-from cutqueue_project import Project
+from cutqueue_project import Project, RenderCancelled
 
 
 LOG = logging.getLogger(__name__)
-ACTIVE = {"queued", "running"}
+ACTIVE = {"queued", "running", "cancelling"}
 
 
 class RenderWorker:
@@ -42,6 +42,29 @@ class RenderWorker:
             self.changed.notify_all()
             return job_id
 
+    def cancel(self, job_id):
+        with self.changed:
+            job = self.project.cancel_job(job_id)
+            if job is None:
+                raise LookupError("Render job not found.")
+            if job["status"] not in {"cancelling", "cancelled"}:
+                raise ValueError("This render job has already finished.")
+            self.changed.notify_all()
+            return job
+
+    def retry(self, job_id):
+        with self.changed:
+            if self.stopping:
+                raise RuntimeError("The render worker is stopping.")
+            job = self.project.job(job_id)
+            if job is None:
+                raise LookupError("Render job not found.")
+            if job["status"] not in {"failed", "cancelled"}:
+                raise ValueError("Only failed or canceled jobs can be retried.")
+            retry = self.project.retry_job(job_id)
+            self.changed.notify_all()
+            return retry
+
     def wait(self, job_id):
         with self.changed:
             while not self.stopping:
@@ -70,21 +93,22 @@ class RenderWorker:
             job_id, timeline = job
             try:
                 self.project.render_job(job_id, timeline)
-            except Exception:
-                LOG.exception("Render job %s failed", job_id)
-                self.record_failure(job_id)
+            except Exception as error:
+                if not isinstance(error, RenderCancelled):
+                    LOG.exception("Render job %s failed", job_id)
+                self.finish_unsuccessful_job(job_id)
             finally:
                 with self.changed:
                     self.changed.notify_all()
 
-    def record_failure(self, job_id):
+    def finish_unsuccessful_job(self, job_id):
         with self.changed:
             while not self.stopping:
                 try:
-                    self.project.fail_job(job_id, "Render failed. Check the server log.")
+                    self.project.finish_unsuccessful_job(job_id)
                     return
                 except sqlite3.Error:
-                    LOG.exception("Could not save failure for render job %s", job_id)
+                    LOG.exception("Could not finish render job %s", job_id)
                     self.changed.wait(timeout=1)
 
     def close(self):

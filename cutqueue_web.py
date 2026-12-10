@@ -30,6 +30,7 @@ MAX_CLIPS = 24
 MAX_EDIT_BYTES = 16_384
 SAVED_PREVIEW = re.compile(r"/api/revisions/([1-9][0-9]*)/preview\.mp4")
 JOB = re.compile(r"/api/jobs/([1-9][0-9]*)")
+JOB_CONTROL = re.compile(r"/api/jobs/([1-9][0-9]*)/(cancel|retry)")
 SOURCE_THUMBNAIL = re.compile(r"/api/sources/(media-[0-9a-f]{64}\.mp4)/thumbnail\.jpg")
 
 
@@ -180,6 +181,9 @@ class EditorHandler(BaseHTTPRequestHandler):
             names = parse_qs(query).get("name", [])
             self.import_source(names[0] if len(names) == 1 else "")
             return
+        if job_control := JOB_CONTROL.fullmatch(self.path):
+            self.control_job(*job_control.groups())
+            return
         if self.path not in ("/api/jobs", "/api/render"):
             self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
             return
@@ -215,6 +219,9 @@ class EditorHandler(BaseHTTPRequestHandler):
             if job["status"] == "failed":
                 self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": job["error"]})
                 return
+            if job["status"] == "cancelled":
+                self.reply_json(HTTPStatus.CONFLICT, {"error": "The render job was canceled."})
+                return
             preview = self.server.project.saved_preview(job["revision_id"])
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             self.log_error("Render failed: %s", error)
@@ -224,6 +231,30 @@ class EditorHandler(BaseHTTPRequestHandler):
             "X-CutQueue-Reused": job["reused"], "X-CutQueue-Encoded": job["encoded"],
             "X-CutQueue-Revision": job["revision_id"],
         })
+
+    def control_job(self, job_id, action):
+        if self.headers.get_content_type() != "application/json":
+            self.reply_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Send an application/json request."})
+            return
+        try:
+            worker = self.server.worker
+            if action == "cancel":
+                job = worker.cancel(job_id)
+                status = HTTPStatus.OK
+            else:
+                job = worker.retry(job_id)
+                status = HTTPStatus.ACCEPTED
+        except LookupError as error:
+            self.reply_json(HTTPStatus.NOT_FOUND, {"error": str(error)})
+            return
+        except ValueError as error:
+            self.reply_json(HTTPStatus.CONFLICT, {"error": str(error)})
+            return
+        except (RuntimeError, sqlite3.Error) as error:
+            self.log_error("Render job update failed: %s", error)
+            self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not update the render job."})
+            return
+        self.reply_json(status, job)
 
 
 class EditorServer(ThreadingHTTPServer):

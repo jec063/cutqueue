@@ -2,6 +2,7 @@ const sourcesList = document.querySelector('#sources');
 const timelineList = document.querySelector('#timeline');
 const historyList = document.querySelector('#history');
 const jobsList = document.querySelector('#jobs');
+const queueStatus = document.querySelector('#queue-status');
 const form = document.querySelector('#edit-form');
 const controls = document.querySelector('#edit-controls');
 const renderButton = document.querySelector('#render');
@@ -22,7 +23,9 @@ let previewRevision;
 let timelineVersion = 0;
 let latestSubmission;
 let monitoring = false;
+let jobVersion = 0;
 const jobs = new Map();
+const jobRequests = new Set();
 
 function make(tag, className, text) {
   const element = document.createElement(tag);
@@ -244,20 +247,74 @@ async function openRevision(revision) {
 }
 
 function applyJobs(updated) {
-  for (const job of updated) jobs.set(job.id, job);
-  const rows = [...jobs.values()].sort((a, b) => b.id - a.id).map(job => {
+  let changed = false;
+  for (const job of updated) {
+    if (jobs.get(job.id)?.status !== job.status) changed = true;
+    jobs.set(job.id, job);
+  }
+  if (!changed) return;
+
+  const focused = document.activeElement.closest('#jobs [data-job-id]')?.dataset.jobId;
+  const allJobs = [...jobs.values()];
+  const retried = new Set(allJobs.map(job => job.retry_of));
+  const rows = allJobs.sort((a, b) => b.id - a.id).map(job => {
     const messages = {
       queued: 'Queued',
       running: 'Rendering',
+      cancelling: 'Stopping after the current step…',
+      cancelled: 'Canceled',
       succeeded: `Saved as revision ${job.revision_id}`,
       failed: job.error,
     };
     const row = make('li', 'job');
+    row.dataset.jobId = job.id;
+    row.tabIndex = -1;
     row.append(make('strong', '', `Job ${job.id}`), make('span', job.status === 'failed' ? 'error' : '', messages[job.status]));
+    if (job.retry_of) row.append(make('span', '', `Retry of job ${job.retry_of}`));
+    if (job.status === 'queued' || job.status === 'running') {
+      row.append(jobButton(job, 'cancel', 'Cancel'));
+    } else if ((job.status === 'failed' || job.status === 'cancelled') && !retried.has(job.id)) {
+      row.append(jobButton(job, 'retry', 'Retry'));
+    }
     return row;
   });
   jobsList.replaceChildren(...rows);
   document.querySelector('#empty-queue').hidden = rows.length > 0;
+  const row = rows.find(item => item.dataset.jobId === focused);
+  if (row) (row.querySelector('button') ?? row).focus({ preventScroll: true });
+}
+
+function jobButton(job, action, label) {
+  const button = makeButton(label, `${label} job ${job.id}`, () => controlJob(job.id, action));
+  if (jobRequests.has(job.id)) button.setAttribute('aria-disabled', 'true');
+  return button;
+}
+
+async function controlJob(id, action) {
+  if (jobRequests.has(id)) return;
+  jobRequests.add(id);
+  const findButton = () => jobsList.querySelector(`[data-job-id="${id}"] button`);
+  findButton()?.setAttribute('aria-disabled', 'true');
+  queueStatus.textContent = '';
+  queueStatus.classList.remove('error');
+  try {
+    const response = await fetch(`/api/jobs/${id}/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    const job = await response.json();
+    if (!response.ok) throw new Error(job.error);
+    jobVersion += 1;
+    applyJobs([job]);
+    if (action === 'retry') queueStatus.textContent = `Job ${job.id} is the retry of job ${id}.`;
+    monitorJobs();
+  } catch (error) {
+    queueStatus.classList.add('error');
+    queueStatus.textContent = error.message || 'Could not update the render job.';
+  } finally {
+    jobRequests.delete(id);
+    findButton()?.removeAttribute('aria-disabled');
+  }
 }
 
 async function getJSON(path) {
@@ -306,7 +363,7 @@ fileInput.addEventListener('change', async () => {
 });
 
 function hasActiveJobs() {
-  return [...jobs.values()].some(job => job.status === 'queued' || job.status === 'running');
+  return [...jobs.values()].some(job => ['queued', 'running', 'cancelling'].includes(job.status));
 }
 
 function hasNewRevisions() {
@@ -321,6 +378,9 @@ async function showCompletedSubmission() {
   if (job.status === 'failed') {
     latestSubmission = undefined;
     showStatus(`Job ${job.id}: ${job.error}`, true);
+  } else if (job.status === 'cancelled') {
+    latestSubmission = undefined;
+    showStatus(`Job ${job.id} canceled.`);
   } else if (job.status === 'succeeded') {
     const revision = revisions.find(item => item.id === job.revision_id);
     try {
@@ -345,7 +405,9 @@ async function monitorJobs() {
     while (latestSubmission || hasActiveJobs() || hasNewRevisions()) {
       await new Promise(resolve => setTimeout(resolve, 300));
       try {
-        applyJobs(await getJSON('/api/jobs'));
+        const version = jobVersion;
+        const updated = await getJSON('/api/jobs');
+        if (version === jobVersion) applyJobs(updated);
         if (hasNewRevisions()) {
           const saved = await getJSON('/api/revisions');
           await loadMissingSources(saved);
