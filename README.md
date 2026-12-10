@@ -99,7 +99,9 @@ python3 -m cutqueue_web --project-dir "$(mktemp -d)"
 3. Change B's **End (s)** to `1.5` and queue another preview. The video is 4 seconds long and reports **2 reused** and **1 encoded**.
 4. Open **Revision 1** in **Cut history** to restore A → B → C and view its saved MP4 immediately. The cache counts describe the original render.
 
-The editor queues a snapshot of the current timeline and lets you continue editing while the worker renders. **Render queue** shows which jobs are queued, rendering, saved, or failed. The local worker renders one job at a time in submission order so later jobs can reuse segments from earlier jobs. Queued and interrupted jobs resume when you restart with the same project directory. Each project supports one running worker.
+The editor queues a snapshot of the current timeline and lets you continue editing while the worker renders. The local worker renders one job at a time in submission order so later jobs can reuse segments from earlier jobs. Queued and interrupted jobs resume when you restart with the same project directory. Each project supports one running worker.
+
+Use **Cancel** in the render queue to cancel a queued job immediately or stop a running job after its current FFmpeg step. Cancellation saves no revision. Any completed segments stay in the cache. Use **Retry** on a canceled or failed job to queue its original edit as a new attempt, with a link to the earlier job. A cancellation request also survives restart.
 
 The worker saves each completed preview, edit list, and render diagnostics together in SQLite. The preview panel shows frame reuse and timing from the original render of each saved revision. Revisions saved before diagnostics were introduced show segment counts. The editor opens the newest saved revision on reload. You can reopen an older cut and queue changes as a new revision. **Reset timeline** restores the initial edit.
 
@@ -113,6 +115,8 @@ The project directory defaults to `.cutqueue-project` and contains the demo foot
 
 `POST /api/jobs` accepts the edit-list format and returns `202 Accepted` with the job ID. Use the source IDs from `GET /api/demo` when referencing imported footage. `GET /api/jobs` lists jobs, and `GET /api/jobs/<id>` reports a job's status, revision ID and cache counts on success, or an error on failure. Fetch a completed preview at `GET /api/revisions/<id>/preview.mp4` using its revision ID. The original `POST /api/render` endpoint submits to the same queue, waits, and returns the MP4.
 
+`POST /api/jobs/<id>/cancel` cancels a queued job immediately and puts a running job in `cancelling` until its worker stops. `POST /api/jobs/<id>/retry` returns the new attempt with a `retry_of` field. Repeating the request returns the same attempt. Send both requests with `Content-Type: application/json`.
+
 ## Tests
 
 [![GitHub Actions integration tests](https://github.com/jec063/cutqueue/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/jec063/cutqueue/actions/workflows/tests.yml)
@@ -121,4 +125,4 @@ The project directory defaults to `.cutqueue-project` and contains the demo foot
 python3 -m unittest discover -s tests -v
 ```
 
-The renderer integration tests decode the rendered frames to check clip sequence, verify timing and format with ffprobe, and assert cache counts. The editor integration tests also check queue recovery, invalid uploads, import deduplication, and cache reuse with imported clips after a restart.
+The renderer integration tests decode the rendered frames to check clip sequence, verify timing and format with ffprobe, and assert cache counts. The editor integration tests also check cancellation during rendering and publication, retry deduplication, queue recovery, and media import.

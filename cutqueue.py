@@ -1,6 +1,7 @@
 """Render a silent MP4 timeline from cached, normalized video segments."""
 
 import argparse
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -173,6 +174,7 @@ def render(
 
 def render_with_diagnostics(
     edit_list: Path, output: Path, cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> tuple[dict[str, int], dict[str, int | float]]:
     started = perf_counter_ns()
     clips = read_edit_list(edit_list)
@@ -189,6 +191,8 @@ def render_with_diagnostics(
     counts = {"reused": 0, "encoded": 0}
     reused_frames = encoded_frames = normalize_ns = 0
     for clip in clips:
+        if check_cancelled is not None:
+            check_cancelled()
         signature = source_signature(clip.source)
         if signature not in hashes:
             hashes[signature] = source_hash(clip.source)
@@ -208,6 +212,8 @@ def render_with_diagnostics(
             encoded_frames += frames
         segments.append(segment)
 
+    if check_cancelled is not None:
+        check_cancelled()
     assemble_started = perf_counter_ns()
     assemble(segments, cache, output)
     finished = perf_counter_ns()

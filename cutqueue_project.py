@@ -12,9 +12,37 @@ from cutqueue_media import MOV_INPUT, MediaLibrary
 
 
 JOB_STATUS_QUERY = """
-    SELECT jobs.id, jobs.status, jobs.revision_id, revisions.reused, revisions.encoded, jobs.error
+    SELECT jobs.id, jobs.status, jobs.revision_id, revisions.reused, revisions.encoded, jobs.error, jobs.retry_of
     FROM jobs LEFT JOIN revisions ON revisions.id = jobs.revision_id
 """
+
+
+class RenderCancelled(Exception):
+    """The job stopped before publishing a revision."""
+
+
+def initialize_jobs(database):
+    columns = {column[1] for column in database.execute("PRAGMA table_info(jobs)")}
+    upgrade = bool(columns) and "retry_of" not in columns
+    if upgrade:
+        database.execute("ALTER TABLE jobs RENAME TO jobs_before_controls")
+    database.execute("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY,
+            edit_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelling', 'cancelled')),
+            revision_id INTEGER REFERENCES revisions(id),
+            error TEXT,
+            retry_of INTEGER UNIQUE REFERENCES jobs(id)
+        )
+    """)
+    if upgrade:
+        database.execute("""
+            INSERT INTO jobs (id, edit_json, status, revision_id, error)
+            SELECT id, edit_json, status, revision_id, error FROM jobs_before_controls
+        """)
+        database.execute("DROP TABLE jobs_before_controls")
+    database.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, id)")
 
 
 class Project:
@@ -27,6 +55,7 @@ class Project:
         self.prepare_sources()
         self.initial_clips = json.loads((self.sources / "abc.json").read_text(encoding="utf-8"))["clips"]
         with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("BEGIN IMMEDIATE")
             database.execute("""
                 CREATE TABLE IF NOT EXISTS revisions (
                     id INTEGER PRIMARY KEY,
@@ -36,22 +65,13 @@ class Project:
                     preview BLOB NOT NULL
                 )
             """)
-            database.execute("""
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id INTEGER PRIMARY KEY,
-                    edit_json TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
-                    revision_id INTEGER REFERENCES revisions(id),
-                    error TEXT
-                )
-            """)
+            initialize_jobs(database)
             database.execute("""
                 CREATE TABLE IF NOT EXISTS render_diagnostics (
                     revision_id INTEGER PRIMARY KEY REFERENCES revisions(id),
                     diagnostics_json TEXT NOT NULL
                 )
             """)
-            database.execute("CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, id)")
         self.media = MediaLibrary(self.sources, self.database)
 
     def prepare_sources(self):
@@ -79,7 +99,28 @@ class Project:
 
     def recover_jobs(self):
         with closing(sqlite3.connect(self.database)) as database, database:
-            database.execute("UPDATE jobs SET status = 'queued' WHERE status = 'running'")
+            database.execute("""
+                UPDATE jobs SET status = CASE status WHEN 'running' THEN 'queued' ELSE 'cancelled' END
+                WHERE status IN ('running', 'cancelling')
+            """)
+
+    def cancel_job(self, job_id):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("""
+                UPDATE jobs SET status = CASE status WHEN 'queued' THEN 'cancelled' ELSE 'cancelling' END
+                WHERE id = ? AND status IN ('queued', 'running')
+            """, (job_id,))
+        return self.job(job_id)
+
+    def retry_job(self, job_id):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("""
+                INSERT INTO jobs (edit_json, status, retry_of)
+                SELECT edit_json, 'queued', id FROM jobs WHERE id = ?
+                ON CONFLICT(retry_of) DO NOTHING
+            """, (job_id,))
+            retry_id = database.execute("SELECT id FROM jobs WHERE retry_of = ?", (job_id,)).fetchone()[0]
+        return self.job(retry_id)
 
     def claim_job(self):
         # Only the worker holding the project lock can claim jobs.
@@ -92,31 +133,47 @@ class Project:
             return job
 
     def render_job(self, job_id, timeline):
+        def check_cancelled():
+            with closing(sqlite3.connect(self.database)) as database:
+                if database.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()[0] == "cancelling":
+                    raise RenderCancelled()
+
         with (
             temporary_path(self.sources, ".json") as edit,
             temporary_path(self.directory, ".mp4") as output,
         ):
             edit.write_text(timeline, encoding="utf-8")
             source_options = {(self.sources / source).resolve(): MOV_INPUT for source in self.media.sources()}
-            counts, diagnostics = render_with_diagnostics(edit, output, self.cache, source_options=source_options)
+            counts, diagnostics = render_with_diagnostics(
+                edit, output, self.cache, source_options=source_options, check_cancelled=check_cancelled,
+            )
             preview = output.read_bytes()
-            with closing(sqlite3.connect(self.database)) as database, database:
-                revision_id = database.execute(
-                    "INSERT INTO revisions (edit_json, reused, encoded, preview) VALUES (?, ?, ?, ?)",
-                    (timeline, counts["reused"], counts["encoded"], preview),
-                ).lastrowid
-                database.execute(
-                    "INSERT INTO render_diagnostics (revision_id, diagnostics_json) VALUES (?, ?)",
-                    (revision_id, json.dumps(diagnostics)),
-                )
-                database.execute(
-                    "UPDATE jobs SET status = 'succeeded', revision_id = ? WHERE id = ?",
-                    (revision_id, job_id),
-                )
-
-    def fail_job(self, job_id, message):
         with closing(sqlite3.connect(self.database)) as database, database:
-            database.execute("UPDATE jobs SET status = 'failed', error = ? WHERE id = ?", (message, job_id))
+            # Serialize a cancellation request with publication of the revision.
+            database.execute("BEGIN IMMEDIATE")
+            if database.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()[0] == "cancelling":
+                raise RenderCancelled()
+            revision_id = database.execute(
+                "INSERT INTO revisions (edit_json, reused, encoded, preview) VALUES (?, ?, ?, ?)",
+                (timeline, counts["reused"], counts["encoded"], preview),
+            ).lastrowid
+            database.execute(
+                "INSERT INTO render_diagnostics (revision_id, diagnostics_json) VALUES (?, ?)",
+                (revision_id, json.dumps(diagnostics)),
+            )
+            database.execute(
+                "UPDATE jobs SET status = 'succeeded', revision_id = ? WHERE id = ?",
+                (revision_id, job_id),
+            )
+
+    def finish_unsuccessful_job(self, job_id):
+        with closing(sqlite3.connect(self.database)) as database, database:
+            database.execute("""
+                UPDATE jobs
+                SET status = CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'failed' END,
+                    error = CASE status WHEN 'cancelling' THEN NULL ELSE 'Render failed. Check the server log.' END
+                WHERE id = ? AND status IN ('running', 'cancelling')
+            """, (job_id,))
 
     def job(self, job_id):
         with closing(sqlite3.connect(self.database)) as database:

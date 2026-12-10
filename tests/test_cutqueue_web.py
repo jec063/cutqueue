@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from cutqueue import render_with_diagnostics
+from cutqueue import encode_segment, render_with_diagnostics
 from cutqueue_project import Project
 from cutqueue_web import EditorServer
 
@@ -80,11 +80,16 @@ class EditorTest(unittest.TestCase):
         with self.request(f"/api/jobs/{job_id}") as response:
             return json.load(response)
 
+    def control_job(self, job_id, action, expected_status=HTTPStatus.OK):
+        with self.request(f"/api/jobs/{job_id}/{action}", {}) as response:
+            self.assertEqual(response.status, expected_status)
+            return json.load(response)
+
     def wait_for_job(self, job_id):
         deadline = monotonic() + 10
         while monotonic() < deadline:
             job = self.job(job_id)
-            if job["status"] in {"succeeded", "failed"}:
+            if job["status"] in {"succeeded", "failed", "cancelled"}:
                 return job
             sleep(0.1)
         self.fail(f"Job {job_id} did not finish")
@@ -118,10 +123,10 @@ class EditorTest(unittest.TestCase):
             second_result = self.wait_for_job(second)
         first_result = self.job(first)
         self.assertEqual(first_result, {
-            "id": first, "status": "succeeded", "revision_id": 1, "reused": 0, "encoded": 3, "error": None,
+            "id": first, "status": "succeeded", "revision_id": 1, "reused": 0, "encoded": 3, "error": None, "retry_of": None,
         })
         self.assertEqual(second_result, {
-            "id": second, "status": "succeeded", "revision_id": 2, "reused": 3, "encoded": 0, "error": None,
+            "id": second, "status": "succeeded", "revision_id": 2, "reused": 3, "encoded": 0, "error": None, "retry_of": None,
         })
         with self.request("/api/revisions") as response:
             self.assertEqual([revision["clips"] for revision in json.load(response)], [[c, a, b], [a, b, c]])
@@ -135,8 +140,78 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(failure["status"], "failed")
         self.assertIsNone(failure["revision_id"])
         self.assertIn("Render failed", failure["error"])
-        success = self.wait_for_job(self.submit_job(clips))
+        attempt = self.control_job(failure["id"], "retry", HTTPStatus.ACCEPTED)
+        success = self.wait_for_job(attempt["id"])
+        self.assertEqual(success["retry_of"], failure["id"])
         self.assertEqual((success["status"], success["revision_id"], success["encoded"]), ("succeeded", 1, 3))
+        self.assertEqual(self.job(failure["id"]), failure)
+
+    def test_cancel_queued_and_running_jobs_then_retry_the_original_cut_once(self):
+        started = Event()
+        release = Event()
+
+        def blocked_encode(*args, **kwargs):
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError("Test did not release the encoder")
+            return encode_segment(*args, **kwargs)
+
+        with self.request("/api/demo") as response:
+            a, b, c = json.load(response)["clips"]
+        with patch("cutqueue.encode_segment", side_effect=blocked_encode) as encoder:
+            try:
+                running = self.submit_job([a, b, c])
+                self.assertTrue(started.wait(5))
+                queued = self.submit_job([c])
+                self.assertEqual(self.control_job(queued, "cancel")["status"], "cancelled")
+                self.assertEqual(self.control_job(running, "cancel")["status"], "cancelling")
+            finally:
+                release.set()
+            self.assertEqual(self.wait_for_job(running)["status"], "cancelled")
+            encoder.assert_called_once()
+        self.assertEqual(self.control_job(running, "cancel")["status"], "cancelled")
+        self.assertEqual(self.job(queued)["status"], "cancelled")
+        with self.request("/api/revisions") as response:
+            self.assertEqual(json.load(response), [])
+        self.assertEqual(len(list((self.workspace / "cache").glob("*.mp4"))), 1)
+        self.assertEqual(list(self.workspace.rglob(".cutqueue-*")), [])
+
+        retry = self.control_job(running, "retry", HTTPStatus.ACCEPTED)
+        self.assertEqual(self.control_job(running, "retry", HTTPStatus.ACCEPTED)["id"], retry["id"])
+        result = self.wait_for_job(retry["id"])
+        self.assertEqual((result["status"], result["reused"], result["encoded"], result["retry_of"]),
+                         ("succeeded", 1, 2, running))
+        with self.request("/api/revisions") as response:
+            self.assertEqual([revision["clips"] for revision in json.load(response)], [[a, b, c]])
+        for action in ("cancel", "retry"):
+            with self.assertRaises(HTTPError) as caught:
+                self.control_job(retry["id"], action)
+            self.assertEqual(caught.exception.code, HTTPStatus.CONFLICT)
+            caught.exception.close()
+
+    def test_cancellation_at_publication_leaves_no_revision(self):
+        rendered = Event()
+        release = Event()
+
+        def block_before_save(*args, **kwargs):
+            result = render_with_diagnostics(*args, **kwargs)
+            rendered.set()
+            if not release.wait(10):
+                raise RuntimeError("Test did not release the renderer")
+            return result
+
+        with self.request("/api/demo") as response:
+            clips = json.load(response)["clips"]
+        with patch("cutqueue_project.render_with_diagnostics", side_effect=block_before_save):
+            try:
+                job = self.submit_job(clips)
+                self.assertTrue(rendered.wait(5))
+                self.assertEqual(self.control_job(job, "cancel")["status"], "cancelling")
+            finally:
+                release.set()
+            self.assertEqual(self.wait_for_job(job)["status"], "cancelled")
+        with self.request("/api/revisions") as response:
+            self.assertEqual(json.load(response), [])
 
     def test_second_worker_cannot_claim_jobs_in_the_same_project(self):
         with self.assertRaisesRegex(RuntimeError, "already has a running render worker"):
@@ -202,6 +277,14 @@ class EditorTest(unittest.TestCase):
                     {path.name: path.stat().st_mtime_ns for path in (project / "cache").iterdir()}, segments,
                 )
 
+            stopping = offline.enqueue([a, b, c])
+            self.assertEqual(offline.claim_job()[0], stopping)
+            self.assertEqual(offline.cancel_job(stopping)["status"], "cancelling")
+            with running_editor(project) as self.base_url:
+                self.assertEqual(self.job(stopping)["status"], "cancelled")
+                with self.request("/api/revisions") as response:
+                    self.assertEqual(len(json.load(response)), 3)
+
     def test_older_revision_remains_playable_after_diagnostics_schema_is_added(self):
         with TemporaryDirectory(prefix="cutqueue-editor-upgrade-") as directory:
             project = Path(directory)
@@ -215,7 +298,17 @@ class EditorTest(unittest.TestCase):
                     )
                 """)
                 database.execute("INSERT INTO revisions VALUES (1, ?, 0, 1, ?)", (json.dumps({"clips": clips}), original))
+                database.execute("""
+                    CREATE TABLE jobs (
+                        id INTEGER PRIMARY KEY, edit_json TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+                        revision_id INTEGER REFERENCES revisions(id), error TEXT
+                    )
+                """)
+                database.execute("CREATE INDEX jobs_by_status ON jobs(status, id)")
+                database.execute("INSERT INTO jobs VALUES (1, ?, 'succeeded', 1, NULL)", (json.dumps({"clips": clips}),))
             with running_editor(project) as self.base_url:
+                self.assertEqual((self.job(1)["status"], self.job(1)["revision_id"]), ("succeeded", 1))
                 with self.request("/api/revisions") as response:
                     self.assertEqual(json.load(response), [{"id": 1, "clips": clips, "reused": 0, "encoded": 1}])
                 with self.request("/api/revisions/1/preview.mp4") as response:
