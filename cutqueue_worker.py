@@ -27,6 +27,7 @@ class RenderWorker:
                 raise RuntimeError("This project already has a running render worker.") from error
             raise
         try:
+            self.project.maintain_cache([])
             self.project.recover_jobs()
             self.thread = Thread(target=self.run, name="cutqueue-render-worker")
             self.thread.start()

@@ -220,6 +220,7 @@ def render(
 def render_with_diagnostics(
     edit_list: Path, output: Path, cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None,
     check_cancelled: Callable[[], None] | None = None,
+    record_segment_use: Callable[[Path], None] | None = None,
 ) -> tuple[dict[str, int], dict[str, int | float]]:
     started = perf_counter_ns()
     clips = read_edit_list(edit_list)
@@ -245,6 +246,8 @@ def render_with_diagnostics(
             counts["encoded"] += 1
             encoded_frames += frames
         segments.append(segment)
+        if record_segment_use is not None:
+            record_segment_use(segment)
 
     if check_cancelled is not None:
         check_cancelled()
