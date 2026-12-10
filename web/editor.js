@@ -18,6 +18,11 @@ const results = document.querySelector('#results');
 const profileSelect = document.querySelector('#preview-profile');
 const previewFormat = document.querySelector('#preview-format');
 const downloadPreview = document.querySelector('#download-preview');
+const comparisonPanel = document.querySelector('#revision-comparison');
+const compareFrom = document.querySelector('#compare-from');
+const compareTo = document.querySelector('#compare-to');
+const compareStatus = document.querySelector('#compare-status');
+const compareResult = document.querySelector('#compare-result');
 
 let demo;
 let clips = [];
@@ -31,6 +36,7 @@ let cacheUsageVersion = 0;
 let latestSubmission;
 let monitoring = false;
 let jobVersion = 0;
+let comparisonVersion = 0;
 const jobs = new Map();
 const jobRequests = new Set();
 
@@ -204,8 +210,81 @@ function drawHistory() {
   });
   historyList.replaceChildren(...items);
   document.querySelector('#empty-history').hidden = items.length > 0;
+  refreshComparisonChoices();
   refreshControls();
 }
+
+function refreshComparisonChoices() {
+  comparisonPanel.hidden = revisions.length < 2;
+  if (comparisonPanel.hidden) return;
+  for (const [select, fallback] of [[compareFrom, revisions[1]], [compareTo, revisions[0]]]) {
+    const previous = select.value;
+    select.replaceChildren(...revisions.map(revision => {
+      const profile = demo.profiles[revision.profile ?? demo.defaultProfile];
+      const option = make('option', '', `Revision ${revision.id} · ${profile.label}`);
+      option.value = revision.id;
+      return option;
+    }));
+    select.value = revisions.some(revision => String(revision.id) === previous) ? previous : fallback.id;
+  }
+}
+
+function clearComparison() {
+  comparisonVersion += 1;
+  compareResult.hidden = true;
+  compareStatus.classList.remove('error');
+  compareStatus.textContent = '';
+}
+
+function showComparison(comparison) {
+  const summary = Object.entries(comparison.counts).filter(([, count]) => count)
+    .map(([kind, count]) => `${count} ${kind}`);
+  const frames = comparison.matching_frames;
+  summary.push(`${frames} ${frames === 1 ? 'frame matches' : 'frames match'} source, trim, and profile`);
+  compareStatus.textContent = summary.join(' · ');
+
+  const profiles = document.querySelector('#compare-profiles');
+  profiles.hidden = comparison.before_profile === comparison.after_profile;
+  if (!profiles.hidden) {
+    const before = demo.profiles[comparison.before_profile].label;
+    const after = demo.profiles[comparison.after_profile].label;
+    profiles.textContent = `Preview quality changed from ${before} to ${after}.`;
+  }
+
+  const labels = { unchanged: 'Unchanged', moved: 'Moved', retrimmed: 'Trim changed', added: 'Added', removed: 'Removed' };
+  const placement = clip => clip ? `${clip.position} · ${clip.start}–${clip.end} s` : '—';
+  const rows = comparison.rows.map(({ kind, before, after }) => {
+    const source = (after ?? before).source;
+    const name = demo.sources[source] ? sourceTitle(demo.sources[source]) : source;
+    const row = make('tr');
+    const title = make('th', '', name);
+    title.scope = 'row';
+    row.append(title, make('td', '', labels[kind]), make('td', '', placement(before)), make('td', '', placement(after)));
+    return row;
+  });
+  document.querySelector('#compare-rows').replaceChildren(...rows);
+  compareResult.hidden = false;
+}
+
+for (const select of [compareFrom, compareTo]) select.addEventListener('change', clearComparison);
+document.querySelector('#compare-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  clearComparison();
+  const version = comparisonVersion;
+  compareStatus.textContent = 'Comparing saved cuts…';
+  try {
+    const query = new URLSearchParams({ from: compareFrom.value, to: compareTo.value });
+    const response = await fetch(`/api/revision-diff?${query}`);
+    const comparison = await response.json();
+    if (version !== comparisonVersion) return;
+    if (!response.ok) throw new Error(comparison.error);
+    showComparison(comparison);
+  } catch (error) {
+    if (version !== comparisonVersion) return;
+    compareStatus.classList.add('error');
+    compareStatus.textContent = error.message || 'Could not compare these revisions.';
+  }
+});
 
 function showDiagnostics(diagnostics) {
   document.querySelector('#diagnostics').hidden = !diagnostics;

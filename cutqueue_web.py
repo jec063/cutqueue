@@ -79,6 +79,10 @@ class EditorHandler(BaseHTTPRequestHandler):
         self.reply(status, "application/json", json.dumps(data).encode("utf-8"), headers)
 
     def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path == "/api/revision-diff":
+            self.reply_revision_diff(query)
+            return
         preview_route = SAVED_PREVIEW.fullmatch(self.path)
         job_route = JOB.fullmatch(self.path)
         thumbnail_route = SOURCE_THUMBNAIL.fullmatch(self.path)
@@ -115,6 +119,26 @@ class EditorHandler(BaseHTTPRequestHandler):
             self.reply_source_thumbnail(thumbnail_route[1])
         else:
             self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+
+    def reply_revision_diff(self, query):
+        params = parse_qs(query)
+        before = params.get("from", [])
+        after = params.get("to", [])
+        if len(before) != 1 or len(after) != 1 or not all(
+            re.fullmatch(r"[1-9][0-9]{0,18}", value) for value in (*before, *after)
+        ):
+            self.reply_json(HTTPStatus.BAD_REQUEST, {"error": "Choose the two revision IDs to compare."})
+            return
+        try:
+            comparison = self.server.project.revision_diff(before[0], after[0])
+        except sqlite3.Error as error:
+            self.log_error("Revision comparison unavailable: %s", error)
+            self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not compare these revisions."})
+            return
+        if comparison is None:
+            self.reply_json(HTTPStatus.NOT_FOUND, {"error": "One or both revisions are unavailable."})
+        else:
+            self.reply_json(HTTPStatus.OK, comparison)
 
     def reply_cache_stats(self):
         try:

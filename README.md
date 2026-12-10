@@ -133,6 +133,8 @@ The worker saves each completed preview, edit list, and render diagnostics toget
 
 Use **Preview quality** in the timeline to switch between Quick and Review. Each saved revision restores its selected profile. **Download MP4** saves the preview currently shown in the player.
 
+Open **Compare revisions** in **Cut history** to inspect moves, trim changes, additions, and removals between two saved cuts. The comparison keeps the longest in-order set of exact source and trim matches, then pairs the remaining exact copies as moves. It pairs remaining trims of the same source in occurrence order, so repeated clips are counted once per placement. The matching frame count requires identical source, trim, and profile. Use **Check cache** to see whether those segments are currently retained.
+
 ### Use your own footage
 
 Click **Import clip** and select an MP4 or MOV video up to 256 MiB. CutQueue copies the file into the project and shows a thumbnail and its usable video duration in seconds. Click **+** beside the clip to add it to the timeline. You can trim and reorder it alongside the demo clips. The preview uses the first video track and is silent.
@@ -148,6 +150,8 @@ The project directory defaults to `.cutqueue-project` and contains the demo foot
 `POST /api/render-plan` accepts the same edit list as `POST /api/jobs`. It returns estimated `reused`, `encoded`, `reused_frames`, and `encoded_frames` totals, plus a `segments` array in timeline order. Each segment reports its frame count and `cached`, `encode`, or `reuse_in_render` status.
 
 `GET /api/cache` returns the number of retained `segments`, their total `bytes`, and the configured `budget_bytes` (`null` for unlimited retention).
+
+`GET /api/revision-diff?from=1&to=2` compares two saved revisions. It returns their profiles, counts by change type, `matching_frames`, and rows with the old and new one-based timeline positions and trims.
 
 ## Tests
 
