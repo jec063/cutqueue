@@ -24,6 +24,7 @@ let previewUrl;
 let previewRevision;
 let timelineVersion = 0;
 let checkingCache = false;
+let cacheUsageVersion = 0;
 let latestSubmission;
 let monitoring = false;
 let jobVersion = 0;
@@ -291,6 +292,7 @@ function applyJobs(updated) {
   document.querySelector('#empty-queue').hidden = rows.length > 0;
   const row = rows.find(item => item.dataset.jobId === focused);
   if (row) (row.querySelector('button') ?? row).focus({ preventScroll: true });
+  return true;
 }
 
 function jobButton(job, action, label) {
@@ -330,6 +332,28 @@ async function getJSON(path) {
   const response = await fetch(path);
   if (!response.ok) throw new Error();
   return response.json();
+}
+
+function formatBytes(bytes) {
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+async function refreshCacheUsage() {
+  const usage = document.querySelector('#cache-usage');
+  const requestedVersion = ++cacheUsageVersion;
+  let text;
+  try {
+    const { segments, bytes, budget_bytes: budget } = await getJSON('/api/cache');
+    const limit = budget === null ? '' : ` / ${formatBytes(budget)}`;
+    text = `Cache · ${segments} ${segments === 1 ? 'segment' : 'segments'} · ${formatBytes(bytes)}${limit}`;
+  } catch {
+    text = 'Cache usage unavailable';
+  }
+  if (requestedVersion !== cacheUsageVersion) return;
+  usage.textContent = text;
+  usage.hidden = false;
 }
 
 async function loadMissingSources(saved) {
@@ -416,7 +440,7 @@ async function monitorJobs() {
       try {
         const version = jobVersion;
         const updated = await getJSON('/api/jobs');
-        if (version === jobVersion) applyJobs(updated);
+        if (version === jobVersion && applyJobs(updated)) await refreshCacheUsage();
         if (hasNewRevisions()) {
           const saved = await getJSON('/api/revisions');
           await loadMissingSources(saved);
@@ -520,6 +544,7 @@ async function loadDemo() {
     drawHistory();
     applyJobs(initialJobs);
     importButton.disabled = false;
+    await refreshCacheUsage();
     if (revisions.length > 0) await openRevision(revisions[0]);
     monitorJobs();
   } catch {

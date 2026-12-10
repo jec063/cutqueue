@@ -19,8 +19,8 @@ from cutqueue_web import EditorServer
 
 
 @contextmanager
-def running_editor(workspace):
-    with EditorServer(("127.0.0.1", 0), workspace) as server:
+def running_editor(workspace, *, cache_budget_bytes=None):
+    with EditorServer(("127.0.0.1", 0), workspace, cache_budget_bytes=cache_budget_bytes) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -106,6 +106,32 @@ class EditorTest(unittest.TestCase):
                 ],
             })
         self.assertEqual({path.name: path.stat().st_mtime_ns for path in (self.workspace / "cache").iterdir()}, segments)
+
+    def test_zero_cache_budget_keeps_segments_through_assembly_and_saved_previews_after_eviction(self):
+        with TemporaryDirectory(prefix="cutqueue-budget-editor-") as directory:
+            project = Path(directory)
+            with running_editor(project, cache_budget_bytes=0) as self.base_url:
+                with self.request("/api/demo") as response:
+                    a = json.load(response)["clips"][0]
+                clips = [a, a, a]
+                first = self.wait_for_job(self.submit_job(clips))
+                self.assertEqual((first["status"], first["reused"], first["encoded"]), ("succeeded", 2, 1))
+                with self.request("/api/cache") as response:
+                    self.assertEqual(json.load(response), {"segments": 0, "bytes": 0, "budget_bytes": 0})
+                self.assertEqual(list((project / "cache").glob("*.mp4")), [])
+                with self.request("/api/revisions/1/preview.mp4") as response:
+                    saved = project / "evicted-preview.mp4"
+                    saved.write_bytes(response.read())
+                probe = subprocess.check_output((
+                    "ffprobe", "-v", "error", "-show_entries", "stream=nb_frames", "-of", "json", str(saved),
+                ))
+                self.assertEqual(json.loads(probe)["streams"][0]["nb_frames"], "135")
+
+                second = self.wait_for_job(self.submit_job(clips))
+                self.assertEqual((second["status"], second["reused"], second["encoded"]), ("succeeded", 2, 1))
+                with self.request("/api/revisions/1/preview.mp4") as response:
+                    self.assertEqual(response.read(), saved.read_bytes())
+                self.assertEqual(list((project / "cache").glob("*.mp4")), [])
 
     def job(self, job_id):
         with self.request(f"/api/jobs/{job_id}") as response:

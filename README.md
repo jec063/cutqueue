@@ -65,6 +65,18 @@ python3 -m cutqueue plan "$demo_dir/cab.json" --cache-dir "$demo_dir/cache"
 
 Checking the cache leaves the queue, revisions, and cache files untouched. Results describe the cache at check time, so another render can change the estimate before you queue yours.
 
+### Limit the editor cache
+
+The timeline shows the number of cached segments and their disk usage. To set a retention budget, start the editor with `--cache-budget-mib`.
+
+```sh
+python3 -m cutqueue_web --cache-budget-mib 64
+```
+
+The worker applies the budget at startup and between jobs, so an active render can use all its segments through assembly. It discards segments too large to fit on their own, then evicts the least recently used segments until the cache fits. Recency survives restart. Imported media and saved previews are stored separately and remain available after eviction.
+
+The editor defaults to unlimited retention. A budget of `0` evicts the segment files after each render. Pass the budget again when restarting the editor. Use a separate segment cache when running the standalone CLI alongside the editor.
+
 ### Measure render work
 
 Add `--diagnostics` to each `render` command above to report output frames reused and encoded, plus wall-clock milliseconds spent normalizing new segments, assembling the MP4, and running the full renderer. Normalization includes encoding and validating new segments. The total also includes edit-list loading, source hashing, and cache lookups.
@@ -130,6 +142,8 @@ The project directory defaults to `.cutqueue-project` and contains the demo foot
 `POST /api/jobs/<id>/cancel` cancels a queued job immediately and puts a running job in `cancelling` until its worker stops. `POST /api/jobs/<id>/retry` returns the new attempt with a `retry_of` field. Repeating the request returns the same attempt. Send both requests with `Content-Type: application/json`.
 
 `POST /api/render-plan` accepts the same edit list as `POST /api/jobs`. It returns estimated `reused`, `encoded`, `reused_frames`, and `encoded_frames` totals, plus a `segments` array in timeline order. Each segment reports its frame count and `cached`, `encode`, or `reuse_in_render` status.
+
+`GET /api/cache` returns the number of retained `segments`, their total `bytes`, and the configured `budget_bytes` (`null` for unlimited retention).
 
 ## Tests
 

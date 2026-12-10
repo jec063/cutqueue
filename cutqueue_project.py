@@ -3,14 +3,17 @@
 from contextlib import closing
 from errno import EEXIST, ENOTEMPTY
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
 from cutqueue import DEMO_COLORS, generate_demo, parse_edit_list, plan_render, render_with_diagnostics, temporary_path
+from cutqueue_cache import SegmentCache
 from cutqueue_media import MOV_INPUT, MediaLibrary
 
 
+LOG = logging.getLogger(__name__)
 JOB_STATUS_QUERY = """
     SELECT jobs.id, jobs.status, jobs.revision_id, revisions.reused, revisions.encoded, jobs.error, jobs.retry_of
     FROM jobs LEFT JOIN revisions ON revisions.id = jobs.revision_id
@@ -46,7 +49,7 @@ def initialize_jobs(database):
 
 
 class Project:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, cache_budget_bytes: int | None = None):
         self.directory = directory.resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.sources = self.directory / "sources"
@@ -73,6 +76,7 @@ class Project:
                 )
             """)
         self.media = MediaLibrary(self.sources, self.database)
+        self.segment_cache = SegmentCache(self.cache, self.database, cache_budget_bytes)
 
     def prepare_sources(self):
         if not self.sources.exists():
@@ -139,21 +143,32 @@ class Project:
         timeline = parse_edit_list(json.dumps({"clips": clips}), self.sources)
         return plan_render(timeline, self.cache, source_options=self.source_options())
 
+    def maintain_cache(self, used: list[Path]):
+        try:
+            self.segment_cache.maintain(used)
+        except (OSError, sqlite3.Error):
+            LOG.exception("Could not maintain the segment cache")
+
     def render_job(self, job_id, timeline):
         def check_cancelled():
             with closing(sqlite3.connect(self.database)) as database:
                 if database.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()[0] == "cancelling":
                     raise RenderCancelled()
 
-        with (
-            temporary_path(self.sources, ".json") as edit,
-            temporary_path(self.directory, ".mp4") as output,
-        ):
-            edit.write_text(timeline, encoding="utf-8")
-            counts, diagnostics = render_with_diagnostics(
-                edit, output, self.cache, source_options=self.source_options(), check_cancelled=check_cancelled,
-            )
-            preview = output.read_bytes()
+        used = []
+        try:
+            with (
+                temporary_path(self.sources, ".json") as edit,
+                temporary_path(self.directory, ".mp4") as output,
+            ):
+                edit.write_text(timeline, encoding="utf-8")
+                counts, diagnostics = render_with_diagnostics(
+                    edit, output, self.cache, source_options=self.source_options(), check_cancelled=check_cancelled,
+                    record_segment_use=used.append,
+                )
+                preview = output.read_bytes()
+        finally:
+            self.maintain_cache(used)
         with closing(sqlite3.connect(self.database)) as database, database:
             # Serialize a cancellation request with publication of the revision.
             database.execute("BEGIN IMMEDIATE")

@@ -93,6 +93,8 @@ class EditorHandler(BaseHTTPRequestHandler):
         elif self.path in ROUTES:
             asset, content_type = ROUTES[self.path]
             self.reply(HTTPStatus.OK, content_type, (ASSETS / asset).read_bytes())
+        elif self.path == "/api/cache":
+            self.reply_cache_stats()
         elif self.path == "/api/revisions":
             try:
                 revisions = self.server.project.revisions()
@@ -109,6 +111,15 @@ class EditorHandler(BaseHTTPRequestHandler):
             self.reply_source_thumbnail(thumbnail_route[1])
         else:
             self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
+
+    def reply_cache_stats(self):
+        try:
+            stats = self.server.project.segment_cache.stats()
+        except OSError as error:
+            self.log_error("Cache usage unavailable: %s", error)
+            self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not read cache usage."})
+            return
+        self.reply_json(HTTPStatus.OK, stats)
 
     def reply_saved_preview(self, revision_id):
         try:
@@ -271,9 +282,9 @@ class EditorHandler(BaseHTTPRequestHandler):
 
 
 class EditorServer(ThreadingHTTPServer):
-    def __init__(self, address, workspace: Path):
+    def __init__(self, address, workspace: Path, *, cache_budget_bytes: int | None = None):
         self.worker = None
-        self.project = Project(workspace)
+        self.project = Project(workspace, cache_budget_bytes=cache_budget_bytes)
         super().__init__(address, EditorHandler)
         try:
             self.worker = RenderWorker(self.project)
@@ -295,12 +306,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=3000)
     parser.add_argument("--project-dir", type=Path, default=Path(".cutqueue-project"), help="store media, cache, and revisions here")
+    parser.add_argument("--cache-budget-mib", type=int, help="maximum retained segment cache size between renders")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
+    if args.cache_budget_mib is not None and args.cache_budget_mib < 0:
+        parser.error("--cache-budget-mib must be nonnegative")
+    budget = args.cache_budget_mib * 1024 ** 2 if args.cache_budget_mib is not None else None
 
     try:
-        with EditorServer(("127.0.0.1", args.port), args.project_dir) as server:
+        with EditorServer(("127.0.0.1", args.port), args.project_dir, cache_budget_bytes=budget) as server:
             print(f"CutQueue editor at http://127.0.0.1:{server.server_port}", flush=True)
             print(f"Project directory {server.project.directory}", flush=True)
             server.serve_forever()
