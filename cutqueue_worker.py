@@ -4,6 +4,7 @@ import logging
 import sqlite3
 from threading import Condition, Thread
 
+from cutqueue import DEFAULT_PROFILE_NAME
 from cutqueue_project import Project, RenderCancelled
 
 
@@ -35,11 +36,11 @@ class RenderWorker:
             self.owner.close()
             raise
 
-    def submit(self, clips) -> int:
+    def submit(self, clips, *, profile: str = DEFAULT_PROFILE_NAME) -> int:
         with self.changed:
             if self.stopping:
                 raise RuntimeError("The render worker is stopping.")
-            job_id = self.project.enqueue(clips)
+            job_id = self.project.enqueue(clips, profile=profile)
             self.changed.notify_all()
             return job_id
 

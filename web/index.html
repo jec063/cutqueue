@@ -34,7 +34,7 @@
       <section class="panel preview-panel" aria-labelledby="preview-title">
         <div class="panel-heading">
           <h2 id="preview-title">Preview</h2>
-          <span class="format">320 × 180 · 30 fps</span>
+          <span id="preview-format" class="format"></span>
         </div>
         <div class="monitor">
           <div id="placeholder" class="placeholder">
@@ -47,6 +47,7 @@
           <span><strong id="reused">0</strong> reused</span>
           <span><strong id="encoded">0</strong> encoded</span>
           <span id="preview-duration"></span>
+          <a id="download-preview" class="download-preview" download>Download MP4</a>
         </div>
         <div id="diagnostics" class="diagnostics" hidden>
           <div class="frame-counts">
@@ -68,6 +69,10 @@
       <div class="panel-heading">
         <h2 id="timeline-title">Timeline</h2>
         <div class="timeline-tools">
+          <div class="profile-picker">
+            <label for="preview-profile">Preview quality</label>
+            <select id="preview-profile" form="edit-form" disabled></select>
+          </div>
           <span id="cache-usage" class="format" hidden></span>
           <span id="clip-count" class="format"></span>
           <button id="check-cache" type="submit" form="edit-form" disabled>Check cache</button>

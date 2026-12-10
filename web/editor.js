@@ -15,6 +15,9 @@ const importStatus = document.querySelector('#import-status');
 const status = document.querySelector('#status');
 const preview = document.querySelector('#preview');
 const results = document.querySelector('#results');
+const profileSelect = document.querySelector('#preview-profile');
+const previewFormat = document.querySelector('#preview-format');
+const downloadPreview = document.querySelector('#download-preview');
 
 let demo;
 let clips = [];
@@ -48,6 +51,7 @@ function timelineChanged() {
   cacheStatus.textContent = '';
   cacheStatus.classList.remove('error');
   for (const hint of timelineList.querySelectorAll('.cache-hint:not([hidden])')) hint.hidden = true;
+  if (!previewUrl) showPreviewFormat(profileSelect.value);
   showStatus(previewUrl ? 'Timeline changed. Queue a preview to see the updated cut.' : '');
 }
 
@@ -63,6 +67,7 @@ function makeButton(text, label, action) {
 function refreshControls() {
   const busy = Boolean(pending);
   controls.disabled = busy;
+  profileSelect.disabled = busy;
   resetButton.disabled = busy;
   renderButton.disabled = busy || clips.length === 0;
   cacheButton.disabled = busy || checkingCache || clips.length === 0;
@@ -174,8 +179,9 @@ function drawTimeline() {
   refreshControls();
 }
 
-function loadTimeline(timeline) {
+function loadTimeline(timeline, profile = demo.defaultProfile) {
   clips = timeline.map(clip => ({ ...clip }));
+  profileSelect.value = profile;
   drawTimeline();
   timelineChanged();
 }
@@ -191,7 +197,8 @@ function drawHistory() {
     button.dataset.revision = revision.id;
     if (revision.id === previewRevision) button.setAttribute('aria-current', 'true');
     const order = revision.clips.map(clip => demo.sources[clip.source].label).join(' → ');
-    button.append(make('span', '', order));
+    const profile = demo.profiles[revision.profile ?? demo.defaultProfile];
+    button.append(make('span', '', `${order} · ${profile.label}`));
     row.append(button);
     return row;
   });
@@ -214,11 +221,20 @@ function showDiagnostics(diagnostics) {
   document.querySelector('#render-time').textContent = `${diagnostics.total_ms.toFixed(1)} ms`;
 }
 
+function showPreviewFormat(profileName) {
+  const profile = demo.profiles[profileName];
+  previewFormat.textContent = `${profile.width} × ${profile.height} · ${demo.fps} fps`;
+}
+
 function showPreview(blob, revision) {
   const nextUrl = URL.createObjectURL(blob);
   if (previewUrl) URL.revokeObjectURL(previewUrl);
   previewUrl = nextUrl;
   preview.src = previewUrl;
+  const profile = revision.profile ?? demo.defaultProfile;
+  showPreviewFormat(profile);
+  downloadPreview.href = previewUrl;
+  downloadPreview.download = `cutqueue-revision-${revision.id}-${profile}.mp4`;
   preview.hidden = false;
   document.querySelector('#placeholder').hidden = true;
   document.querySelector('#reused').textContent = revision.reused;
@@ -245,7 +261,7 @@ async function openRevision(revision) {
   showStatus(`Opening revision ${revision.id}…`);
   try {
     const blob = await previewBlob(revision.id);
-    loadTimeline(revision.clips);
+    loadTimeline(revision.clips, revision.profile);
     showPreview(blob, revision);
     showStatus(`Opened revision ${revision.id}. The cache counts are from its original render.`);
   } catch {
@@ -496,7 +512,10 @@ async function checkCache(edit) {
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (pending || clips.length === 0) return;
-  const edit = { clips: clips.map(clip => ({ ...clip, start: Number(clip.start), end: Number(clip.end) })) };
+  const edit = {
+    profile: profileSelect.value,
+    clips: clips.map(clip => ({ ...clip, start: Number(clip.start), end: Number(clip.end) })),
+  };
   if (event.submitter === cacheButton) {
     await checkCache(edit);
     return;
@@ -530,6 +549,7 @@ preview.addEventListener('loadedmetadata', () => {
 });
 preview.addEventListener('error', () => showStatus('This browser could not play the MP4 preview.', true));
 resetButton.addEventListener('click', resetTimeline);
+profileSelect.addEventListener('change', timelineChanged);
 
 async function loadDemo() {
   try {
@@ -538,6 +558,11 @@ async function loadDemo() {
     ]);
     demo = initialDemo;
     revisions = initialRevisions;
+    profileSelect.replaceChildren(...Object.entries(demo.profiles).map(([name, profile]) => {
+      const option = make('option', '', `${profile.label} (${profile.width} × ${profile.height})`);
+      option.value = name;
+      return option;
+    }));
     drawSources();
     resetTimeline();
     await loadMissingSources(revisions);

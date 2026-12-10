@@ -68,8 +68,8 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(len(list((self.workspace / "cache").iterdir())), 4)
         self.assertEqual(list(self.workspace.rglob(".cutqueue-*")), [])
 
-    def submit_job(self, clips):
-        with self.request("/api/jobs", {"clips": clips}) as response:
+    def submit_job(self, clips, **options):
+        with self.request("/api/jobs", {"clips": clips, **options}) as response:
             self.assertEqual(response.status, HTTPStatus.ACCEPTED)
             job = json.load(response)
             self.assertEqual(job["status"], "queued")
@@ -202,6 +202,38 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(success["retry_of"], failure["id"])
         self.assertEqual((success["status"], success["revision_id"], success["encoded"]), ("succeeded", 1, 3))
         self.assertEqual(self.job(failure["id"]), failure)
+
+    def test_review_profile_is_planned_and_restored_when_a_job_is_retried(self):
+        with self.request("/api/demo") as response:
+            demo = json.load(response)
+        self.assertEqual(demo["defaultProfile"], "quick")
+        self.assertEqual(demo["profiles"]["review"], {"label": "Review", "width": 640, "height": 360})
+        clips = [demo["clips"][0]]
+        first = self.wait_for_job(self.submit_job(clips))
+        self.assertEqual(first["status"], "succeeded")
+        with self.request("/api/render-plan", {"clips": clips, "profile": "review"}) as response:
+            self.assertEqual(json.load(response)["encoded_frames"], 45)
+        with self.assertRaises(HTTPError) as caught:
+            self.request("/api/jobs", {"clips": clips, "profile": "unknown"})
+        self.assertEqual(caught.exception.code, HTTPStatus.BAD_REQUEST)
+        caught.exception.close()
+
+        with patch("cutqueue_project.render_with_diagnostics", side_effect=RuntimeError("simulated FFmpeg failure")):
+            with self.assertLogs("cutqueue_worker", level="ERROR"):
+                failure = self.wait_for_job(self.submit_job(clips, profile="review"))
+        self.assertEqual(failure["status"], "failed")
+        retry = self.control_job(failure["id"], "retry", HTTPStatus.ACCEPTED)
+        success = self.wait_for_job(retry["id"])
+        self.assertEqual((success["status"], success["encoded"], success["retry_of"]), ("succeeded", 1, failure["id"]))
+        with self.request("/api/revisions") as response:
+            self.assertEqual(json.load(response)[0]["profile"], "review")
+        with self.request(f'/api/revisions/{success["revision_id"]}/preview.mp4') as response:
+            preview = self.workspace / "review.mp4"
+            preview.write_bytes(response.read())
+        probe = subprocess.check_output((
+            "ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "json", str(preview),
+        ))
+        self.assertEqual(json.loads(probe)["streams"], [{"width": 640, "height": 360}])
 
     def test_cancel_queued_and_running_jobs_then_retry_the_original_cut_once(self):
         started = Event()

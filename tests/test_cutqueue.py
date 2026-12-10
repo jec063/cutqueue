@@ -29,7 +29,7 @@ class RendererTest(unittest.TestCase):
         self.cache = self.directory / "cache"
         cli("generate-demo", self.directory)
 
-    def assert_preview(self, path, expected_frames):
+    def assert_preview(self, path, expected_frames, *, size=(320, 180)):
         probe = json.loads(command(
             "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path,
         ).stdout)
@@ -37,7 +37,7 @@ class RendererTest(unittest.TestCase):
         stream = probe["streams"][0]
         self.assertEqual(stream["codec_type"], "video")
         self.assertEqual(stream["codec_name"], "h264")
-        self.assertEqual((stream["width"], stream["height"]), (320, 180))
+        self.assertEqual((stream["width"], stream["height"]), size)
         self.assertEqual(stream["pix_fmt"], "yuv420p")
         self.assertEqual(Fraction(stream["avg_frame_rate"]), 30)
         self.assertEqual(Fraction(stream["start_time"]), 0)
@@ -83,6 +83,41 @@ class RendererTest(unittest.TestCase):
                 self.assertGreaterEqual(diagnostics["total_ms"], diagnostics["normalize_ms"] + diagnostics["assemble_ms"])
                 self.assert_preview(output, frames)
         self.assertEqual(len(list(self.cache.iterdir())), 4)
+
+    def test_review_profile_uses_its_own_cache_and_keeps_default_preview_compatible(self):
+        clips = json.loads((self.directory / "abc.json").read_text())["clips"][:2]
+        quick = self.directory / "quick.json"
+        quick.write_text(json.dumps({"clips": clips}))
+        review = self.directory / "review.json"
+        review.write_text(json.dumps({"profile": "review", "clips": clips}))
+        preview = self.directory / "preview.mp4"
+        first = cli("render", quick, preview, "--cache-dir", self.cache)
+        self.assertEqual(json.loads(first.stdout), {"reused": 0, "encoded": 2})
+        self.assert_preview(preview, "A" * 45 + "B" * 45)
+        quick_segments = set(self.cache.iterdir())
+
+        planned = json.loads(cli("plan", review, "--cache-dir", self.cache).stdout)
+        self.assertEqual((planned["reused_frames"], planned["encoded_frames"]), (0, 90))
+        self.assertEqual(set(self.cache.iterdir()), quick_segments)
+        second = cli("render", review, preview, "--cache-dir", self.cache)
+        self.assertEqual(json.loads(second.stdout), {"reused": 0, "encoded": 2})
+        self.assert_preview(preview, "A" * 45 + "B" * 45, size=(640, 360))
+        self.assertEqual(len(set(self.cache.iterdir()) - quick_segments), 2)
+
+        review.write_text(json.dumps({"profile": "review", "clips": clips[::-1]}))
+        third = cli("render", review, preview, "--cache-dir", self.cache)
+        self.assertEqual(json.loads(third.stdout), {"reused": 2, "encoded": 0})
+        self.assert_preview(preview, "B" * 45 + "A" * 45, size=(640, 360))
+        explicit_quick = json.loads(quick.read_text()) | {"profile": "quick"}
+        quick.write_text(json.dumps(explicit_quick))
+        default_again = cli("render", quick, preview, "--cache-dir", self.cache)
+        self.assertEqual(json.loads(default_again.stdout), {"reused": 2, "encoded": 0})
+        self.assert_preview(preview, "A" * 45 + "B" * 45)
+
+        review.write_text(json.dumps({"profile": "unknown", "clips": clips}))
+        invalid = cli("plan", review, "--cache-dir", self.cache, check=False)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertIn(b"Preview profile must be one of", invalid.stderr)
 
     def test_one_frame_segments_stay_on_the_output_frame_grid(self):
         order = "ABC" * 34
