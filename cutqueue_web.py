@@ -184,7 +184,7 @@ class EditorHandler(BaseHTTPRequestHandler):
         if job_control := JOB_CONTROL.fullmatch(self.path):
             self.control_job(*job_control.groups())
             return
-        if self.path not in ("/api/jobs", "/api/render"):
+        if self.path not in ("/api/jobs", "/api/render", "/api/render-plan"):
             self.reply_json(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
             return
         if self.headers.get_content_type() != "application/json":
@@ -204,6 +204,10 @@ class EditorHandler(BaseHTTPRequestHandler):
         except sqlite3.Error as error:
             self.log_error("Media library unavailable: %s", error)
             self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not read the media library."})
+            return
+
+        if self.path == "/api/render-plan":
+            self.reply_render_plan(clips)
             return
 
         try:
@@ -231,6 +235,15 @@ class EditorHandler(BaseHTTPRequestHandler):
             "X-CutQueue-Reused": job["reused"], "X-CutQueue-Encoded": job["encoded"],
             "X-CutQueue-Revision": job["revision_id"],
         })
+
+    def reply_render_plan(self, clips):
+        try:
+            plan = self.server.project.cache_plan(clips)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            self.log_error("Cache check failed: %s", error)
+            self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not check the cache. Check the server log."})
+            return
+        self.reply_json(HTTPStatus.OK, plan)
 
     def control_job(self, job_id, action):
         if self.headers.get_content_type() != "application/json":

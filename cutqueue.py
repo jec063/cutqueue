@@ -1,7 +1,7 @@
 """Render a silent MP4 timeline from cached, normalized video segments."""
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -41,6 +41,10 @@ class Clip:
     start: Decimal
     end: Decimal
 
+    @property
+    def frame_count(self) -> int:
+        return time_to_frame(self.end) - time_to_frame(self.start)
+
 
 def run(*args: str) -> str:
     try:
@@ -61,7 +65,11 @@ def time_to_frame(seconds: Decimal) -> int:
 
 
 def read_edit_list(path: Path) -> list[Clip]:
-    document = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal, parse_int=Decimal)
+    return parse_edit_list(path.read_text(encoding="utf-8"), path.parent)
+
+
+def parse_edit_list(contents: str, source_dir: Path) -> list[Clip]:
+    document = json.loads(contents, parse_float=Decimal, parse_int=Decimal)
     if not isinstance(document, dict) or not isinstance(document.get("clips"), list) or not document["clips"]:
         raise ValueError("edit list must contain a nonempty 'clips' array")
 
@@ -74,7 +82,7 @@ def read_edit_list(path: Path) -> list[Clip]:
             raise ValueError(f"clip {index} needs numeric start and end times in seconds")
         if start < 0 or end <= start or time_to_frame(end) <= time_to_frame(start):
             raise ValueError(f"clip {index} needs a nonnegative trim spanning at least one output frame")
-        clips.append(Clip((path.parent / entry["source"]).resolve(), start, end))
+        clips.append(Clip((source_dir / entry["source"]).resolve(), start, end))
     return clips
 
 
@@ -106,6 +114,43 @@ def segment_key(clip: Clip, digest: str, ffmpeg_version: str, input_options: tup
         "settings": settings,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def segment_inputs(
+    clips: list[Clip], cache: Path, source_options: dict[Path, tuple[str, ...]] | None,
+    check_cancelled: Callable[[], None] | None = None,
+) -> Iterator[tuple[Clip, Path, tuple[int, int, int, int, int], tuple[str, ...]]]:
+    ffmpeg_version = run("ffmpeg", "-version").splitlines()[0]
+    hashes = {}
+    for clip in clips:
+        if check_cancelled is not None:
+            check_cancelled()
+        signature = source_signature(clip.source)
+        if signature not in hashes:
+            hashes[signature] = source_hash(clip.source)
+        if source_signature(clip.source) != signature:
+            raise ValueError(f"source changed during hashing: {clip.source}")
+        input_options = source_options.get(clip.source, ()) if source_options else ()
+        segment = cache / f"{segment_key(clip, hashes[signature], ffmpeg_version, input_options)}.mp4"
+        yield clip, segment, signature, input_options
+
+
+def plan_render(clips: list[Clip], cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None) -> dict:
+    estimates = {"reused": 0, "encoded": 0, "reused_frames": 0, "encoded_frames": 0}
+    segments = []
+    outcomes = {}
+    for clip, segment, _, _ in segment_inputs(clips, cache.resolve(), source_options):
+        if segment not in outcomes:
+            status = "cached" if segment.is_file() else "encode"
+            outcomes[segment] = "reuse_in_render" if status == "encode" else status
+        else:
+            status = outcomes[segment]
+        count = "encoded" if status == "encode" else "reused"
+        frames = clip.frame_count
+        estimates[count] += 1
+        estimates[f"{count}_frames"] += frames
+        segments.append({"status": status, "frames": frames})
+    return {**estimates, "segments": segments}
 
 
 @contextmanager
@@ -185,22 +230,11 @@ def render_with_diagnostics(
         raise ValueError("preview must be outside the cache and distinct from the edit list and source clips")
     cache.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg_version = run("ffmpeg", "-version").splitlines()[0]
     segments = []
-    hashes = {}
     counts = {"reused": 0, "encoded": 0}
     reused_frames = encoded_frames = normalize_ns = 0
-    for clip in clips:
-        if check_cancelled is not None:
-            check_cancelled()
-        signature = source_signature(clip.source)
-        if signature not in hashes:
-            hashes[signature] = source_hash(clip.source)
-        if source_signature(clip.source) != signature:
-            raise ValueError(f"source changed during hashing: {clip.source}")
-        input_options = source_options.get(clip.source, ()) if source_options else ()
-        segment = cache / f"{segment_key(clip, hashes[signature], ffmpeg_version, input_options)}.mp4"
-        frames = time_to_frame(clip.end) - time_to_frame(clip.start)
+    for clip, segment, signature, input_options in segment_inputs(clips, cache, source_options, check_cancelled):
+        frames = clip.frame_count
         if segment.is_file():
             counts["reused"] += 1
             reused_frames += frames
@@ -264,11 +298,16 @@ def main() -> None:
     render_parser.add_argument("output", type=Path)
     render_parser.add_argument("--cache-dir", type=Path, default=Path(".cutqueue-cache"))
     render_parser.add_argument("--diagnostics", action="store_true", help="include frame counts and phase timings")
+    plan_parser = commands.add_parser("plan", help="estimate segment and frame reuse before rendering")
+    plan_parser.add_argument("edit_list", type=Path)
+    plan_parser.add_argument("--cache-dir", type=Path, default=Path(".cutqueue-cache"))
     args = parser.parse_args()
 
     try:
         if args.command == "generate-demo":
             generate_demo(args.directory)
+        elif args.command == "plan":
+            print(json.dumps(plan_render(read_edit_list(args.edit_list), args.cache_dir)))
         elif args.diagnostics:
             counts, diagnostics = render_with_diagnostics(args.edit_list, args.output, args.cache_dir)
             print(json.dumps({**counts, "diagnostics": diagnostics}))

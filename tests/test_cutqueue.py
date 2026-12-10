@@ -68,7 +68,11 @@ class RendererTest(unittest.TestCase):
         for name, counts, frames, reused_frames in cases:
             with self.subTest(edit=name):
                 output = self.directory / f"{name}-preview.mp4"
-                result = cli("render", self.directory / f"{name}.json", output, "--cache-dir", self.cache, "--diagnostics")
+                edit = self.directory / f"{name}.json"
+                plan = json.loads(cli("plan", edit, "--cache-dir", self.cache).stdout)
+                self.assertEqual((plan["reused"], plan["encoded"]), (counts["reused"], counts["encoded"]))
+                self.assertEqual((plan["reused_frames"], plan["encoded_frames"]), (reused_frames, len(frames) - reused_frames))
+                result = cli("render", edit, output, "--cache-dir", self.cache, "--diagnostics")
                 reported = json.loads(result.stdout)
                 diagnostics = reported.pop("diagnostics")
                 self.assertEqual(reported, counts)
@@ -87,6 +91,13 @@ class RendererTest(unittest.TestCase):
             "clips": [{"source": f"{label}.mp4", "start": 0, "end": 0.04} for label in order],
         }))
         output = self.directory / "one-frame-cuts.mp4"
+        plan = json.loads(cli("plan", edit, "--cache-dir", self.cache).stdout)
+        self.assertEqual((plan["reused"], plan["encoded"], plan["reused_frames"], plan["encoded_frames"]), (99, 3, 99, 3))
+        self.assertEqual(plan["segments"], [
+            {"status": "encode" if index < 3 else "reuse_in_render", "frames": 1} for index in range(len(order))
+        ])
+        self.assertFalse(self.cache.exists())
+        self.assertFalse(output.exists())
         result = cli("render", edit, output, "--cache-dir", self.cache)
         self.assertEqual(json.loads(result.stdout), {"reused": 99, "encoded": 3})
         self.assert_preview(output, order)
