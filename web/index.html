@@ -98,6 +98,25 @@
     <section class="panel history-panel" aria-labelledby="history-title">
       <h2 id="history-title">Cut history</h2>
       <p id="empty-history" class="status">Render a preview to save a revision.</p>
+      <details id="revision-comparison" class="revision-comparison" hidden>
+        <summary>Compare revisions</summary>
+        <form id="compare-form" class="compare-form">
+          <label for="compare-from">From revision</label>
+          <select id="compare-from" required></select>
+          <label for="compare-to">To revision</label>
+          <select id="compare-to" required></select>
+          <button type="submit">Compare cuts</button>
+        </form>
+        <p id="compare-status" class="status" role="status"></p>
+        <div id="compare-result" hidden>
+          <p id="compare-profiles" class="status" hidden></p>
+          <table class="compare-table">
+            <caption class="sr-only">Clip placement and trim changes</caption>
+            <thead><tr><th scope="col">Clip</th><th scope="col">Change</th><th scope="col">From</th><th scope="col">To</th></tr></thead>
+            <tbody id="compare-rows"></tbody>
+          </table>
+        </div>
+      </details>
       <ul id="history" class="history"></ul>
     </section>
   </main>

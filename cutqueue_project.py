@@ -13,6 +13,7 @@ from cutqueue import (
     render_with_diagnostics, temporary_path,
 )
 from cutqueue_cache import SegmentCache
+from cutqueue_compare import compare_edits
 from cutqueue_media import MOV_INPUT, MediaLibrary
 
 
@@ -235,3 +236,11 @@ class Project:
         with closing(sqlite3.connect(self.database)) as database:
             row = database.execute("SELECT preview FROM revisions WHERE id = ?", (revision_id,)).fetchone()
             return row[0] if row else None
+
+    def revision_diff(self, before_id: str, after_id: str):
+        with closing(sqlite3.connect(self.database)) as database:
+            rows = database.execute("SELECT id, edit_json FROM revisions WHERE id IN (?, ?)", (before_id, after_id))
+            edits = {str(revision_id): json.loads(edit_json) for revision_id, edit_json in rows}
+        if before_id not in edits or after_id not in edits:
+            return None
+        return compare_edits(edits[before_id], edits[after_id])

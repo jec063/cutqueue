@@ -126,7 +126,7 @@ video { display: block; width: 100%; height: 100%; min-height: 0; object-fit: co
 .timeline-tools { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 12px; }
 .timeline-tools button { min-height: 30px; }
 .profile-picker { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .8rem; }
-.profile-picker select {
+.profile-picker select, .compare-form select {
   min-height: 30px;
   padding: 3px 6px;
   border: 1px solid var(--border);
@@ -198,6 +198,15 @@ fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
 .history button[aria-current="true"] { border-color: var(--accent); }
 .history button span { color: var(--muted); font-weight: 400; overflow-wrap: anywhere; }
 .history button:disabled { opacity: .65; }
+.revision-comparison { margin-top: 12px; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.revision-comparison summary { cursor: pointer; color: var(--accent); font-weight: 600; font-size: .9rem; }
+.compare-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block: 12px; }
+.compare-form label { color: var(--muted); font-size: .8rem; }
+.compare-form button { min-height: 30px; }
+.compare-table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 10px; font-size: .82rem; }
+.compare-table th, .compare-table td { padding: 7px 6px; border-top: 1px solid var(--border); text-align: left; overflow-wrap: anywhere; }
+.compare-table th { color: var(--muted); font-weight: 500; }
+.compare-table th:first-child { width: 28%; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (max-width: 720px) {

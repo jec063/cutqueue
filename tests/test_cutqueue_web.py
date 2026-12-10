@@ -68,6 +68,25 @@ class EditorTest(unittest.TestCase):
         self.assertEqual(len(list((self.workspace / "cache").iterdir())), 4)
         self.assertEqual(list(self.workspace.rglob(".cutqueue-*")), [])
 
+        cache = {path.name: path.stat().st_mtime_ns for path in (self.workspace / "cache").iterdir()}
+        with self.request("/api/revision-diff?from=1&to=2") as response:
+            reorder = json.load(response)
+            self.assertEqual((reorder["counts"]["moved"], reorder["matching_frames"]), (1, 135))
+            self.assertEqual(reorder["rows"][0]["before"]["position"], 3)
+            self.assertEqual(reorder["rows"][0]["after"]["position"], 1)
+        with self.request("/api/revision-diff?from=2&to=3") as response:
+            trim = json.load(response)
+            self.assertEqual((trim["counts"]["retrimmed"], trim["matching_frames"]), (1, 90))
+            self.assertEqual(trim["rows"][2]["after"]["end"], 1.5)
+        for query, status in (("from=1&to=999", HTTPStatus.NOT_FOUND), ("from=1&from=2&to=x", HTTPStatus.BAD_REQUEST)):
+            with self.assertRaises(HTTPError) as caught:
+                self.request(f"/api/revision-diff?{query}")
+            self.assertEqual(caught.exception.code, status)
+            caught.exception.close()
+        self.assertEqual({path.name: path.stat().st_mtime_ns for path in (self.workspace / "cache").iterdir()}, cache)
+        with self.request("/api/jobs") as response:
+            self.assertEqual(len(json.load(response)), 3)
+
     def submit_job(self, clips, **options):
         with self.request("/api/jobs", {"clips": clips, **options}) as response:
             self.assertEqual(response.status, HTTPStatus.ACCEPTED)
@@ -132,6 +151,9 @@ class EditorTest(unittest.TestCase):
                 with self.request("/api/revisions/1/preview.mp4") as response:
                     self.assertEqual(response.read(), saved.read_bytes())
                 self.assertEqual(list((project / "cache").glob("*.mp4")), [])
+                with self.request("/api/revision-diff?from=1&to=2") as response:
+                    comparison = json.load(response)
+                    self.assertEqual((comparison["counts"]["unchanged"], comparison["matching_frames"]), (3, 135))
 
     def job(self, job_id):
         with self.request(f"/api/jobs/{job_id}") as response:
@@ -227,6 +249,9 @@ class EditorTest(unittest.TestCase):
         self.assertEqual((success["status"], success["encoded"], success["retry_of"]), ("succeeded", 1, failure["id"]))
         with self.request("/api/revisions") as response:
             self.assertEqual(json.load(response)[0]["profile"], "review")
+        with self.request(f'/api/revision-diff?from=1&to={success["revision_id"]}') as response:
+            diff = json.load(response)
+            self.assertEqual((diff["before_profile"], diff["after_profile"], diff["matching_frames"]), ("quick", "review", 0))
         with self.request(f'/api/revisions/{success["revision_id"]}/preview.mp4') as response:
             preview = self.workspace / "review.mp4"
             preview.write_bytes(response.read())
