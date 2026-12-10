@@ -8,7 +8,10 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from cutqueue import DEMO_COLORS, generate_demo, parse_edit_list, plan_render, render_with_diagnostics, temporary_path
+from cutqueue import (
+    DEFAULT_PROFILE_NAME, DEMO_COLORS, generate_demo, parse_edit_list, plan_render,
+    render_with_diagnostics, temporary_path,
+)
 from cutqueue_cache import SegmentCache
 from cutqueue_media import MOV_INPUT, MediaLibrary
 
@@ -93,11 +96,14 @@ class Project:
         if not all((self.sources / name).is_file() for name in required):
             raise ValueError(f"Project demo sources are incomplete in {self.sources}.")
 
-    def enqueue(self, clips) -> int:
+    def enqueue(self, clips, *, profile: str = DEFAULT_PROFILE_NAME) -> int:
+        edit = {"clips": clips}
+        if profile != DEFAULT_PROFILE_NAME:
+            edit["profile"] = profile
         with closing(sqlite3.connect(self.database)) as database, database:
             job = database.execute(
                 "INSERT INTO jobs (edit_json, status) VALUES (?, 'queued')",
-                (json.dumps({"clips": clips}),),
+                (json.dumps(edit),),
             )
             return job.lastrowid
 
@@ -139,8 +145,8 @@ class Project:
     def source_options(self):
         return {(self.sources / source).resolve(): MOV_INPUT for source in self.media.sources()}
 
-    def cache_plan(self, clips):
-        timeline = parse_edit_list(json.dumps({"clips": clips}), self.sources)
+    def cache_plan(self, clips, *, profile: str = DEFAULT_PROFILE_NAME):
+        timeline = parse_edit_list(json.dumps({"clips": clips, "profile": profile}), self.sources)
         return plan_render(timeline, self.cache, source_options=self.source_options())
 
     def maintain_cache(self, used: list[Path]):
@@ -216,7 +222,10 @@ class Project:
             """)
             revisions = []
             for revision_id, edit_json, reused, encoded, diagnostics_json in rows:
-                revision = {"id": revision_id, "clips": json.loads(edit_json)["clips"], "reused": reused, "encoded": encoded}
+                edit = json.loads(edit_json)
+                revision = {"id": revision_id, "clips": edit["clips"], "reused": reused, "encoded": encoded}
+                if "profile" in edit:
+                    revision["profile"] = edit["profile"]
                 if diagnostics_json is not None:
                     revision["diagnostics"] = json.loads(diagnostics_json)
                 revisions.append(revision)

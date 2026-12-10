@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 from typing import BinaryIO
 
-from cutqueue import FPS, VIDEO_FILTER, VIDEO_ONLY, ffmpeg, run, temporary_path, time_to_frame
+from cutqueue import DEFAULT_PROFILE, FPS, VIDEO_ONLY, ffmpeg, run, temporary_path, time_to_frame
 
 
 MAX_MEDIA_BYTES = 256 * 1024 * 1024
@@ -90,7 +90,7 @@ class MediaLibrary:
                     with temporary_path(self.directory, ".jpg") as still:
                         ffmpeg(
                             "-y", *MOV_INPUT, "-i", str(staged), *VIDEO_ONLY,
-                            "-vf", f"{VIDEO_FILTER},scale=160:90", "-frames:v", "1", "-threads:v", "1",
+                            "-vf", f"{DEFAULT_PROFILE.video_filter},scale=160:90", "-frames:v", "1", "-threads:v", "1",
                             "-q:v", "4", "-update", "1", str(still),
                         )
                         thumbnail = still.read_bytes()

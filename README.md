@@ -23,7 +23,9 @@ Each entry names a local video file and gives the start and exclusive end in sec
 }
 ```
 
-The renderer samples the first video stream at 30 fps. Trim boundaries are rounded to the nearest output frame, with ties rounded up. The rounded range must contain at least one frame and fit within the sampled source. Output is a silent 320×180 H.264 MP4 in `yuv420p`, with padding for other aspect ratios.
+The renderer samples the first video stream at 30 fps. Trim boundaries are rounded to the nearest output frame, with ties rounded up. The rounded range must contain at least one frame and fit within the sampled source. Output is a silent H.264 MP4 in `yuv420p`, with padding for other aspect ratios.
+
+An edit list can include a top-level `"profile"` field. **Quick** (`"quick"`, 320×180) is the default when the field is omitted. **Review** (`"review"`, 640×360) is useful for a larger playback copy. Cache reuse is calculated for the selected profile, including in `cutqueue plan`.
 
 The cache defaults to `.cutqueue-cache` in the current directory. A segment key uses the source bytes' SHA-256, both trim boundaries, and the encoding settings. Moving a file or reordering the edit list preserves its segment keys. Each finished segment is moved into the cache atomically after its frame count is checked.
 
@@ -128,6 +130,8 @@ The editor queues a snapshot of the current timeline and lets you continue editi
 Use **Cancel** in the render queue to cancel a queued job immediately or stop a running job after its current FFmpeg step. Cancellation saves no revision. Any completed segments stay in the cache. Use **Retry** on a canceled or failed job to queue its original edit as a new attempt, with a link to the earlier job. A cancellation request also survives restart.
 
 The worker saves each completed preview, edit list, and render diagnostics together in SQLite. The preview panel shows frame reuse and timing from the original render of each saved revision. Revisions saved before diagnostics were introduced show segment counts. The editor opens the newest saved revision on reload. You can reopen an older cut and queue changes as a new revision. **Reset timeline** restores the initial edit.
+
+Use **Preview quality** in the timeline to switch between Quick and Review. Each saved revision restores its selected profile. **Download MP4** saves the preview currently shown in the player.
 
 ### Use your own footage
 

@@ -13,14 +13,9 @@ from tempfile import NamedTemporaryFile
 from time import perf_counter_ns
 
 
-WIDTH, HEIGHT, FPS = 320, 180, 30
+FPS = 30
 TIMESCALE = 30_000
 FRAME_TICKS = TIMESCALE // FPS
-VIDEO_FILTER = (
-    f"scale=w='max(2,2*trunc(min({WIDTH},{HEIGHT}*dar)/2))':"
-    f"h='max(2,2*trunc(min({HEIGHT},{WIDTH}/dar)/2))',"
-    f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
-)
 ENCODE_OPTIONS = (
     "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-profile:v", "high",
     "-pix_fmt", "yuv420p", "-bf", "0", "-g", str(FPS), "-threads:v", "2",
@@ -36,6 +31,35 @@ DEMO_DURATION = 3
 
 
 @dataclass(frozen=True)
+class PreviewProfile:
+    label: str
+    width: int
+    height: int
+
+    @property
+    def video_filter(self) -> str:
+        return (
+            f"scale=w='max(2,2*trunc(min({self.width},{self.height}*dar)/2))':"
+            f"h='max(2,2*trunc(min({self.height},{self.width}/dar)/2))',"
+            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+        )
+
+
+DEFAULT_PROFILE_NAME = "quick"
+PREVIEW_PROFILES = {
+    DEFAULT_PROFILE_NAME: PreviewProfile("Quick", 320, 180),
+    "review": PreviewProfile("Review", 640, 360),
+}
+DEFAULT_PROFILE = PREVIEW_PROFILES[DEFAULT_PROFILE_NAME]
+
+
+def validate_profile(name: object) -> str:
+    if not isinstance(name, str) or name not in PREVIEW_PROFILES:
+        raise ValueError(f"Preview profile must be one of {', '.join(PREVIEW_PROFILES)}.")
+    return name
+
+
+@dataclass(frozen=True)
 class Clip:
     source: Path
     start: Decimal
@@ -44,6 +68,12 @@ class Clip:
     @property
     def frame_count(self) -> int:
         return time_to_frame(self.end) - time_to_frame(self.start)
+
+
+@dataclass(frozen=True)
+class EditList:
+    clips: list[Clip]
+    profile: str
 
 
 def run(*args: str) -> str:
@@ -64,14 +94,15 @@ def time_to_frame(seconds: Decimal) -> int:
     return (2 * numerator * FPS + denominator) // (2 * denominator)
 
 
-def read_edit_list(path: Path) -> list[Clip]:
+def read_edit_list(path: Path) -> EditList:
     return parse_edit_list(path.read_text(encoding="utf-8"), path.parent)
 
 
-def parse_edit_list(contents: str, source_dir: Path) -> list[Clip]:
+def parse_edit_list(contents: str, source_dir: Path) -> EditList:
     document = json.loads(contents, parse_float=Decimal, parse_int=Decimal)
     if not isinstance(document, dict) or not isinstance(document.get("clips"), list) or not document["clips"]:
         raise ValueError("edit list must contain a nonempty 'clips' array")
+    profile = validate_profile(document.get("profile", DEFAULT_PROFILE_NAME))
 
     clips = []
     for index, entry in enumerate(document["clips"], start=1):
@@ -83,7 +114,7 @@ def parse_edit_list(contents: str, source_dir: Path) -> list[Clip]:
         if start < 0 or end <= start or time_to_frame(end) <= time_to_frame(start):
             raise ValueError(f"clip {index} needs a nonnegative trim spanning at least one output frame")
         clips.append(Clip((source_dir / entry["source"]).resolve(), start, end))
-    return clips
+    return EditList(clips, profile)
 
 
 def source_signature(path: Path) -> tuple[int, int, int, int, int]:
@@ -96,12 +127,15 @@ def source_hash(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def segment_key(clip: Clip, digest: str, ffmpeg_version: str, input_options: tuple[str, ...] = ()) -> str:
+def segment_key(
+    clip: Clip, digest: str, ffmpeg_version: str, input_options: tuple[str, ...] = (),
+    *, profile: PreviewProfile = DEFAULT_PROFILE,
+) -> str:
     settings = {
         "version": 1,
         "ffmpeg": ffmpeg_version,
         "fps": FPS,
-        "filter": VIDEO_FILTER,
+        "filter": profile.video_filter,
         "encode": ENCODE_OPTIONS,
         "mp4": MP4_OPTIONS,
     }
@@ -117,12 +151,13 @@ def segment_key(clip: Clip, digest: str, ffmpeg_version: str, input_options: tup
 
 
 def segment_inputs(
-    clips: list[Clip], cache: Path, source_options: dict[Path, tuple[str, ...]] | None,
+    edit: EditList, cache: Path, source_options: dict[Path, tuple[str, ...]] | None,
     check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[tuple[Clip, Path, tuple[int, int, int, int, int], tuple[str, ...]]]:
     ffmpeg_version = run("ffmpeg", "-version").splitlines()[0]
+    profile = PREVIEW_PROFILES[edit.profile]
     hashes = {}
-    for clip in clips:
+    for clip in edit.clips:
         if check_cancelled is not None:
             check_cancelled()
         signature = source_signature(clip.source)
@@ -131,15 +166,16 @@ def segment_inputs(
         if source_signature(clip.source) != signature:
             raise ValueError(f"source changed during hashing: {clip.source}")
         input_options = source_options.get(clip.source, ()) if source_options else ()
-        segment = cache / f"{segment_key(clip, hashes[signature], ffmpeg_version, input_options)}.mp4"
+        key = segment_key(clip, hashes[signature], ffmpeg_version, input_options, profile=profile)
+        segment = cache / f"{key}.mp4"
         yield clip, segment, signature, input_options
 
 
-def plan_render(clips: list[Clip], cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None) -> dict:
+def plan_render(edit: EditList, cache: Path, *, source_options: dict[Path, tuple[str, ...]] | None = None) -> dict:
     estimates = {"reused": 0, "encoded": 0, "reused_frames": 0, "encoded_frames": 0}
     segments = []
     outcomes = {}
-    for clip, segment, _, _ in segment_inputs(clips, cache.resolve(), source_options):
+    for clip, segment, _, _ in segment_inputs(edit, cache.resolve(), source_options):
         if segment not in outcomes:
             status = "cached" if segment.is_file() else "encode"
             outcomes[segment] = "reuse_in_render" if status == "encode" else status
@@ -165,12 +201,13 @@ def temporary_path(directory: Path, suffix: str):
 
 def encode_segment(
     clip: Clip, target: Path, signature: tuple[int, int, int, int, int], input_options: tuple[str, ...] = (),
+    *, profile: PreviewProfile = DEFAULT_PROFILE,
 ) -> None:
     first, stop = time_to_frame(clip.start), time_to_frame(clip.end)
     frame_count = stop - first
     filters = (
         f"setpts=PTS-STARTPTS,fps={FPS},trim=start_frame={first}:end_frame={stop},"
-        f"setpts=PTS-STARTPTS,{VIDEO_FILTER}"
+        f"setpts=PTS-STARTPTS,{profile.video_filter}"
     )
     with temporary_path(target.parent, ".mp4") as temp:
         ffmpeg(
@@ -179,13 +216,15 @@ def encode_segment(
         )
         probe = json.loads(run(
             "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-            "stream=nb_frames,time_base,duration_ts", "-of", "json", str(temp),
+            "stream=nb_frames,time_base,duration_ts,width,height", "-of", "json", str(temp),
         ))
         streams = probe.get("streams", [])
         if not streams or streams[0].get("nb_frames") != str(frame_count):
             raise ValueError(f"{clip.source}: trim extends beyond available video frames")
         # The concat demuxer uses the MP4 duration to place the next segment.
         stream = streams[0]
+        if (stream.get("width"), stream.get("height")) != (profile.width, profile.height):
+            raise ValueError(f"{clip.source}: normalized segment has unexpected dimensions")
         expected_ticks = frame_count * FRAME_TICKS
         if stream.get("time_base") != f"1/{TIMESCALE}" or stream.get("duration_ts") != expected_ticks:
             raise ValueError(f"{clip.source}: normalized segment has inconsistent timing")
@@ -223,25 +262,26 @@ def render_with_diagnostics(
     record_segment_use: Callable[[Path], None] | None = None,
 ) -> tuple[dict[str, int], dict[str, int | float]]:
     started = perf_counter_ns()
-    clips = read_edit_list(edit_list)
+    edit = read_edit_list(edit_list)
+    profile = PREVIEW_PROFILES[edit.profile]
     cache, output = cache.resolve(), output.resolve()
     if output.suffix.lower() != ".mp4":
         raise ValueError("preview output must have an .mp4 extension")
-    if output.is_relative_to(cache) or output == edit_list.resolve() or any(output == clip.source for clip in clips):
+    if output.is_relative_to(cache) or output == edit_list.resolve() or any(output == clip.source for clip in edit.clips):
         raise ValueError("preview must be outside the cache and distinct from the edit list and source clips")
     cache.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     segments = []
     counts = {"reused": 0, "encoded": 0}
     reused_frames = encoded_frames = normalize_ns = 0
-    for clip, segment, signature, input_options in segment_inputs(clips, cache, source_options, check_cancelled):
+    for clip, segment, signature, input_options in segment_inputs(edit, cache, source_options, check_cancelled):
         frames = clip.frame_count
         if segment.is_file():
             counts["reused"] += 1
             reused_frames += frames
         else:
             normalize_started = perf_counter_ns()
-            encode_segment(clip, segment, signature, input_options)
+            encode_segment(clip, segment, signature, input_options, profile=profile)
             normalize_ns += perf_counter_ns() - normalize_started
             counts["encoded"] += 1
             encoded_frames += frames
@@ -274,7 +314,8 @@ def generate_demo(directory: Path) -> None:
 
     for label, color in DEMO_COLORS.items():
         ffmpeg(
-            "-n", "-f", "lavfi", "-i", f"color=c={color}:s={WIDTH}x{HEIGHT}:r={FPS}:d={DEMO_DURATION}",
+            "-n", "-f", "lavfi", "-i",
+            f"color=c={color}:s={DEFAULT_PROFILE.width}x{DEFAULT_PROFILE.height}:r={FPS}:d={DEMO_DURATION}",
             *VIDEO_ONLY, "-vf", f"drawtext=font=Sans:text={label}:fontcolor=white:"
             "fontsize=96:x=(w-tw)/2:y=(h-th)/2",
             *ENCODE_OPTIONS, *MP4_OPTIONS, str(directory / f"{label}.mp4"),

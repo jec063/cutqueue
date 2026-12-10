@@ -1,6 +1,7 @@
 """Serve CutQueue's local editor and project media library."""
 
 import argparse
+from dataclasses import asdict
 from decimal import Decimal, DecimalException
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,7 +11,7 @@ import re
 import sqlite3
 from urllib.parse import parse_qs
 
-from cutqueue import DEMO_COLORS, DEMO_DURATION, time_to_frame
+from cutqueue import DEFAULT_PROFILE_NAME, DEMO_COLORS, DEMO_DURATION, FPS, PREVIEW_PROFILES, time_to_frame, validate_profile
 from cutqueue_media import MAX_MEDIA_BYTES
 from cutqueue_project import Project
 from cutqueue_worker import RenderWorker
@@ -34,7 +35,7 @@ JOB_CONTROL = re.compile(r"/api/jobs/([1-9][0-9]*)/(cancel|retry)")
 SOURCE_THUMBNAIL = re.compile(r"/api/sources/(media-[0-9a-f]{64}\.mp4)/thumbnail\.jpg")
 
 
-def validate_edit(body: bytes, sources: dict) -> list[dict]:
+def validate_edit(body: bytes, sources: dict) -> tuple[list[dict], str]:
     try:
         document = json.loads(body.decode("utf-8"), parse_float=Decimal, parse_int=Decimal)
     except (ValueError, DecimalException, RecursionError) as error:
@@ -42,6 +43,7 @@ def validate_edit(body: bytes, sources: dict) -> list[dict]:
     clips = document.get("clips") if isinstance(document, dict) else None
     if not isinstance(clips, list) or not 1 <= len(clips) <= MAX_CLIPS:
         raise ValueError(f"Add between 1 and {MAX_CLIPS} clips to the timeline.")
+    profile = validate_profile(document.get("profile", DEFAULT_PROFILE_NAME))
 
     validated = []
     for index, clip in enumerate(clips, start=1):
@@ -58,7 +60,7 @@ def validate_edit(body: bytes, sources: dict) -> list[dict]:
         if not 0 <= start < end <= duration or time_to_frame(start) == time_to_frame(end):
             raise ValueError(f"Clip {index} must span at least one frame between 0 and {duration} seconds.")
         validated.append({"source": source, "start": float(start), "end": float(end)})
-    return validated
+    return validated, profile
 
 
 class EditorHandler(BaseHTTPRequestHandler):
@@ -89,6 +91,8 @@ class EditorHandler(BaseHTTPRequestHandler):
                 return
             self.reply_json(HTTPStatus.OK, {
                 "sources": sources, "clips": self.server.project.initial_clips, "maxClips": MAX_CLIPS,
+                "profiles": {name: asdict(profile) for name, profile in PREVIEW_PROFILES.items()},
+                "defaultProfile": DEFAULT_PROFILE_NAME, "fps": FPS,
             })
         elif self.path in ROUTES:
             asset, content_type = ROUTES[self.path]
@@ -208,7 +212,7 @@ class EditorHandler(BaseHTTPRequestHandler):
 
         body = self.rfile.read(length)
         try:
-            clips = validate_edit(body, self.server.sources())
+            clips, profile = validate_edit(body, self.server.sources())
         except ValueError as error:
             self.reply_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
             return
@@ -218,12 +222,12 @@ class EditorHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/render-plan":
-            self.reply_render_plan(clips)
+            self.reply_render_plan(clips, profile)
             return
 
         try:
             worker = self.server.worker
-            job_id = worker.submit(clips)
+            job_id = worker.submit(clips, profile=profile)
             if self.path == "/api/jobs":
                 self.reply_json(HTTPStatus.ACCEPTED, {"id": job_id, "status": "queued"}, {
                     "Location": f"/api/jobs/{job_id}",
@@ -247,9 +251,9 @@ class EditorHandler(BaseHTTPRequestHandler):
             "X-CutQueue-Revision": job["revision_id"],
         })
 
-    def reply_render_plan(self, clips):
+    def reply_render_plan(self, clips, profile):
         try:
-            plan = self.server.project.cache_plan(clips)
+            plan = self.server.project.cache_plan(clips, profile=profile)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             self.log_error("Cache check failed: %s", error)
             self.reply_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not check the cache. Check the server log."})
