@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from cutqueue import DEMO_COLORS, generate_demo, render_with_diagnostics, temporary_path
+from cutqueue import DEMO_COLORS, generate_demo, parse_edit_list, plan_render, render_with_diagnostics, temporary_path
 from cutqueue_media import MOV_INPUT, MediaLibrary
 
 
@@ -132,6 +132,13 @@ class Project:
                 database.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job[0],))
             return job
 
+    def source_options(self):
+        return {(self.sources / source).resolve(): MOV_INPUT for source in self.media.sources()}
+
+    def cache_plan(self, clips):
+        timeline = parse_edit_list(json.dumps({"clips": clips}), self.sources)
+        return plan_render(timeline, self.cache, source_options=self.source_options())
+
     def render_job(self, job_id, timeline):
         def check_cancelled():
             with closing(sqlite3.connect(self.database)) as database:
@@ -143,9 +150,8 @@ class Project:
             temporary_path(self.directory, ".mp4") as output,
         ):
             edit.write_text(timeline, encoding="utf-8")
-            source_options = {(self.sources / source).resolve(): MOV_INPUT for source in self.media.sources()}
             counts, diagnostics = render_with_diagnostics(
-                edit, output, self.cache, source_options=source_options, check_cancelled=check_cancelled,
+                edit, output, self.cache, source_options=self.source_options(), check_cancelled=check_cancelled,
             )
             preview = output.read_bytes()
         with closing(sqlite3.connect(self.database)) as database, database:

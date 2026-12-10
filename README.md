@@ -53,6 +53,18 @@ printf 'Open the previews in %s\n' "$demo_dir"
 
 The third edit changes B's end from 2.0 to 1.5 seconds while keeping the other trims and the order from the second edit.
 
+### Check the cache before rendering
+
+Choose **Check cache** in the editor to see which timeline placements can reuse cached frames and which will need encoding. The check uses the current segment cache. If a segment is missing and appears more than once, the first placement needs an encode and later placements can reuse it in the same render.
+
+The CLI reports the same estimate in JSON. After the first demo render, this command predicts zero newly encoded frames for the reorder.
+
+```sh
+python3 -m cutqueue plan "$demo_dir/cab.json" --cache-dir "$demo_dir/cache"
+```
+
+Checking the cache leaves the queue, revisions, and cache files untouched. Results describe the cache at check time, so another render can change the estimate before you queue yours.
+
 ### Measure render work
 
 Add `--diagnostics` to each `render` command above to report output frames reused and encoded, plus wall-clock milliseconds spent normalizing new segments, assembling the MP4, and running the full renderer. Normalization includes encoding and validating new segments. The total also includes edit-list loading, source hashing, and cache lookups.
@@ -116,6 +128,8 @@ The project directory defaults to `.cutqueue-project` and contains the demo foot
 `POST /api/jobs` accepts the edit-list format and returns `202 Accepted` with the job ID. Use the source IDs from `GET /api/demo` when referencing imported footage. `GET /api/jobs` lists jobs, and `GET /api/jobs/<id>` reports a job's status, revision ID and cache counts on success, or an error on failure. Fetch a completed preview at `GET /api/revisions/<id>/preview.mp4` using its revision ID. The original `POST /api/render` endpoint submits to the same queue, waits, and returns the MP4.
 
 `POST /api/jobs/<id>/cancel` cancels a queued job immediately and puts a running job in `cancelling` until its worker stops. `POST /api/jobs/<id>/retry` returns the new attempt with a `retry_of` field. Repeating the request returns the same attempt. Send both requests with `Content-Type: application/json`.
+
+`POST /api/render-plan` accepts the same edit list as `POST /api/jobs`. It returns estimated `reused`, `encoded`, `reused_frames`, and `encoded_frames` totals, plus a `segments` array in timeline order. Each segment reports its frame count and `cached`, `encode`, or `reuse_in_render` status.
 
 ## Tests
 

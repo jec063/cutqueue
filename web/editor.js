@@ -6,6 +6,8 @@ const queueStatus = document.querySelector('#queue-status');
 const form = document.querySelector('#edit-form');
 const controls = document.querySelector('#edit-controls');
 const renderButton = document.querySelector('#render');
+const cacheButton = document.querySelector('#check-cache');
+const cacheStatus = document.querySelector('#cache-check-status');
 const resetButton = document.querySelector('#reset');
 const importButton = document.querySelector('#import');
 const fileInput = document.querySelector('#source-file');
@@ -21,6 +23,7 @@ let pending;
 let previewUrl;
 let previewRevision;
 let timelineVersion = 0;
+let checkingCache = false;
 let latestSubmission;
 let monitoring = false;
 let jobVersion = 0;
@@ -41,6 +44,9 @@ function showStatus(message, error = false) {
 
 function timelineChanged() {
   timelineVersion += 1;
+  cacheStatus.textContent = '';
+  cacheStatus.classList.remove('error');
+  for (const hint of timelineList.querySelectorAll('.cache-hint:not([hidden])')) hint.hidden = true;
   showStatus(previewUrl ? 'Timeline changed. Queue a preview to see the updated cut.' : '');
 }
 
@@ -58,6 +64,7 @@ function refreshControls() {
   controls.disabled = busy;
   resetButton.disabled = busy;
   renderButton.disabled = busy || clips.length === 0;
+  cacheButton.disabled = busy || checkingCache || clips.length === 0;
   renderButton.textContent = pending === 'submit' ? 'Submitting…' : 'Queue preview';
   for (const button of sourcesList.querySelectorAll('button')) {
     button.disabled = busy || clips.length >= demo.maxClips;
@@ -155,7 +162,9 @@ function drawTimeline() {
       trimField(clip, 'start', 'Start', position, source.duration),
       trimField(clip, 'end', 'End', position, source.duration),
     );
-    card.append(header, trims);
+    const hint = make('p', 'cache-hint');
+    hint.hidden = true;
+    card.append(header, trims, hint);
     return card;
   });
   timelineList.replaceChildren(...entries);
@@ -167,11 +176,11 @@ function drawTimeline() {
 function loadTimeline(timeline) {
   clips = timeline.map(clip => ({ ...clip }));
   drawTimeline();
+  timelineChanged();
 }
 
 function resetTimeline() {
   loadTimeline(demo.clips);
-  timelineChanged();
 }
 
 function drawHistory() {
@@ -424,10 +433,50 @@ async function monitorJobs() {
   }
 }
 
+async function checkCache(edit) {
+  if (checkingCache) return;
+  const checkedVersion = timelineVersion;
+  checkingCache = true;
+  refreshControls();
+  cacheStatus.classList.remove('error');
+  cacheStatus.textContent = 'Checking the segment cache…';
+  for (const hint of timelineList.querySelectorAll('.cache-hint:not([hidden])')) hint.hidden = true;
+  try {
+    const response = await fetch('/api/render-plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(edit),
+    });
+    const plan = await response.json();
+    if (checkedVersion !== timelineVersion) return;
+    if (!response.ok) throw new Error(plan.error);
+    const labels = { cached: 'Cached', encode: 'Will encode', reuse_in_render: 'Reuse from earlier clip' };
+    const hints = timelineList.querySelectorAll('.cache-hint');
+    plan.segments.forEach(({ status, frames }, index) => {
+      const hint = hints[index];
+      hint.textContent = `${labels[status]} · ${frames} ${frames === 1 ? 'frame' : 'frames'}`;
+      hint.dataset.cacheState = status;
+      hint.hidden = false;
+    });
+    cacheStatus.textContent = `Estimate · ${plan.reused} reused (${plan.reused_frames} frames) · ${plan.encoded} to encode (${plan.encoded_frames} frames)`;
+  } catch (error) {
+    if (checkedVersion !== timelineVersion) return;
+    cacheStatus.classList.add('error');
+    cacheStatus.textContent = error.message || 'Could not check the cache.';
+  } finally {
+    checkingCache = false;
+    refreshControls();
+  }
+}
+
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (pending || clips.length === 0) return;
   const edit = { clips: clips.map(clip => ({ ...clip, start: Number(clip.start), end: Number(clip.end) })) };
+  if (event.submitter === cacheButton) {
+    await checkCache(edit);
+    return;
+  }
   const submittedVersion = timelineVersion;
   pending = 'submit';
   refreshControls();

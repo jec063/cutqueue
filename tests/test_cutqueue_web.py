@@ -76,6 +76,37 @@ class EditorTest(unittest.TestCase):
             self.assertEqual(response.headers["Location"], f'/api/jobs/{job["id"]}')
             return job["id"]
 
+    def test_cache_check_reports_each_placement_without_creating_a_job_or_cache(self):
+        with self.request("/api/demo") as response:
+            a, b, c = json.load(response)["clips"]
+        edit = {"clips": [a, a, c]}
+        with self.request("/api/render-plan", edit) as response:
+            self.assertEqual(json.load(response), {
+                "reused": 1, "encoded": 2, "reused_frames": 45, "encoded_frames": 90,
+                "segments": [
+                    {"status": "encode", "frames": 45}, {"status": "reuse_in_render", "frames": 45},
+                    {"status": "encode", "frames": 45},
+                ],
+            })
+        self.assertFalse((self.workspace / "cache").exists())
+        self.assertEqual(list(self.workspace.rglob(".cutqueue-*")), [])
+        for path in ("/api/jobs", "/api/revisions"):
+            with self.request(path) as response:
+                self.assertEqual(json.load(response), [])
+
+        result = self.wait_for_job(self.submit_job([a, b, c]))
+        self.assertEqual(result["status"], "succeeded")
+        segments = {path.name: path.stat().st_mtime_ns for path in (self.workspace / "cache").iterdir()}
+        with self.request("/api/render-plan", {"clips": [c, a, {**b, "end": 1.5}]}) as response:
+            self.assertEqual(json.load(response), {
+                "reused": 2, "encoded": 1, "reused_frames": 90, "encoded_frames": 30,
+                "segments": [
+                    {"status": "cached", "frames": 45}, {"status": "cached", "frames": 45},
+                    {"status": "encode", "frames": 30},
+                ],
+            })
+        self.assertEqual({path.name: path.stat().st_mtime_ns for path in (self.workspace / "cache").iterdir()}, segments)
+
     def job(self, job_id):
         with self.request(f"/api/jobs/{job_id}") as response:
             return json.load(response)
@@ -356,6 +387,10 @@ class EditorTest(unittest.TestCase):
             with running_editor(project) as self.base_url:
                 with self.request("/api/demo") as response:
                     self.assertEqual(json.load(response)["sources"][source], imported["details"])
+                with self.request("/api/render-plan", {"clips": [footage, a]}) as response:
+                    plan = json.load(response)
+                    self.assertEqual((plan["reused_frames"], plan["encoded_frames"]), (113, 0))
+                    self.assertEqual([segment["status"] for segment in plan["segments"]], ["cached", "cached"])
                 second = self.wait_for_job(self.submit_job([footage, a]))
                 self.assertEqual((second["status"], second["reused"], second["encoded"]), ("succeeded", 2, 0))
                 third = self.wait_for_job(self.submit_job([{**footage, "end": 1}, a]))

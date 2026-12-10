@@ -67,8 +67,12 @@
     <section class="panel timeline-panel" aria-labelledby="timeline-title">
       <div class="panel-heading">
         <h2 id="timeline-title">Timeline</h2>
-        <span id="clip-count" class="format"></span>
+        <div class="timeline-tools">
+          <span id="clip-count" class="format"></span>
+          <button id="check-cache" type="submit" form="edit-form" disabled>Check cache</button>
+        </div>
       </div>
+      <p id="cache-check-status" class="status" role="status"></p>
       <form id="edit-form">
         <fieldset id="edit-controls" disabled>
           <legend class="sr-only">Order and trims</legend>
